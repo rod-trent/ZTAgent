@@ -361,21 +361,23 @@ class CharterTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
-    def test_cli_human_report_states_that_nothing_changed(self) -> None:
+    def test_assess_waits_for_the_assessor(self) -> None:
+        ledger = self._ledger()
         buffer = io.StringIO()
         with redirect_stdout(buffer):
-            code = main(["assess"])
+            code = main(["--ledger", str(ledger), "assess"])
         text = buffer.getvalue()
-        self.assertEqual(code, 0)
-        self.assertIn("Nothing was changed.", text)
-        self.assertIn("agent_as_human:g-copilot-finance", text)
-        self.assertIn("g-ada-ga", text)
-        self.assertIn("Auto recommendations (not applied)", text)
+        self.assertEqual(code, 1)
+        self.assertIn("not authorized to rank", text)
+        self.assertIn("cartographer:map", text)
+        self.assertNotIn("Finance close workbook", text)
 
-    def test_cli_json_is_read_only(self) -> None:
+    def test_cli_json_is_read_only_after_authorization(self) -> None:
+        ledger = self._ledger()
+        self._authorize_ranking(ledger)
         buffer = io.StringIO()
         with redirect_stdout(buffer):
-            code = main(["assess", "--json"])
+            code = main(["--ledger", str(ledger), "assess", "--json"])
         self.assertEqual(code, 0)
         payload = json.loads(buffer.getvalue())
         self.assertEqual(payload["mode"], "read-only")
@@ -384,16 +386,34 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(all(packet["executed"] is False for packet in payload["packets"]))
         self.assertGreater(payload["packets"][0]["score"], payload["packets"][3]["score"])
         self.assertIn("rollback", payload["packets"][0])
+        self.assertEqual(payload["packets"][0]["agent"], "registrar")
+        self.assertEqual(payload["packets"][0]["authorization"], "pending")
 
-    def test_graph_command_lists_the_demo(self) -> None:
+    def test_graph_waits_for_the_cartographer(self) -> None:
+        ledger = self._ledger()
         buffer = io.StringIO()
         with redirect_stdout(buffer):
-            code = main(["graph"])
-        text = buffer.getvalue()
-        self.assertEqual(code, 0)
-        self.assertIn("Contoso Research Copilot", text)
-        self.assertIn("Finance close workbook", text)
-        self.assertIn("just-in-time", text)
+            code = main(["--ledger", str(ledger), "graph"])
+        self.assertEqual(code, 1)
+        self.assertIn("not authorized to publish", buffer.getvalue())
+
+    def _ledger(self) -> Path:
+        return self.ledger
+
+    def setUp(self) -> None:
+        import tempfile
+
+        self._temporary = tempfile.TemporaryDirectory()
+        self.ledger = Path(self._temporary.name) / "audit.jsonl"
+
+    def tearDown(self) -> None:
+        self._temporary.cleanup()
+
+    def _authorize_ranking(self, ledger: Path) -> None:
+        for request_id in ("cartographer:map", "assessor:rank"):
+            with redirect_stdout(io.StringIO()):
+                code = main(["--ledger", str(ledger), "authorize", request_id, "--by", "Ada Lopez"])
+            self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

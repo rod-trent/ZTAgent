@@ -1,0 +1,797 @@
+"""Five agents. Each one suggests its own tasks and waits for a person.
+
+A person authorizes one request, or passes --full to authorize that agent's
+whole task. The audit log is the only source for the next suggestion.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from ztagent.auditlog import (
+    AuditEvent,
+    append_events,
+    load_events,
+    next_event_id,
+    related_decisions,
+)
+from ztagent.demo import contoso
+from ztagent.engine import assess
+from ztagent.models import DecisionPacket, TrustGraph
+
+CARTOGRAPHER = "cartographer"
+ASSESSOR = "assessor"
+REGISTRAR = "registrar"
+ENFORCER = "enforcer"
+EVIDENCE = "evidence"
+
+AGENTS = (CARTOGRAPHER, ASSESSOR, REGISTRAR, ENFORCER, EVIDENCE)
+
+AGENT_TASK = {
+    CARTOGRAPHER: "Map principals, resources, and grants into the trust graph.",
+    ASSESSOR: "Rank every path and hand each gap to the agent that owns it.",
+    REGISTRAR: "Admit AI agents as principals with their own identity, scoped tools, and an owner.",
+    ENFORCER: "Change standing access, consents, credentials, exceptions, and attestation.",
+    EVIDENCE: "Record each human decision so the other agents can read it.",
+}
+
+MAP_ID = "cartographer:map"
+RANK_ID = "assessor:rank"
+
+Clock = Callable[[], str]
+
+
+class AuthorizationError(Exception):
+    """A person asked for a decision the log cannot accept."""
+
+
+@dataclass
+class TaskRecord:
+    id: str
+    agent: str
+    task: str
+    summary: str
+    action: str
+    rollback: str
+    depends_on: tuple[str, ...]
+    ready_when: str
+    recommendation: str
+    score: int | None
+    packet_id: str
+    rule_id: str
+    sources: tuple[str, ...]
+    impact: str
+
+
+@dataclass
+class LogState:
+    records: dict[str, TaskRecord] = field(default_factory=dict)
+    granted: dict[str, AuditEvent] = field(default_factory=dict)
+    denied: dict[str, AuditEvent] = field(default_factory=dict)
+    accepted: set[str] = field(default_factory=set)
+    requested: set[str] = field(default_factory=set)
+    full_grants: dict[str, AuditEvent] = field(default_factory=dict)
+    events: list[AuditEvent] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TaskView:
+    id: str
+    agent: str
+    task: str
+    summary: str
+    action: str
+    rollback: str
+    recommendation: str
+    score: int | None
+    status: str
+    sources: tuple[str, ...]
+    related: tuple[str, ...]
+    decided_by: str
+    via: str
+    packet_id: str
+    rule_id: str
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def default_ledger(path: Path | None) -> Path:
+    if path is not None:
+        return path
+    return Path(".ztagent") / "audit.jsonl"
+
+
+def owner_for(packet: DecisionPacket) -> str:
+    """Registrar owns AI principals. The enforcer owns access changes."""
+
+    if packet.rule_id in {"agent_as_human", "fresh_broad_agent_tool"}:
+        return REGISTRAR
+    if packet.rule_id == "unowned_principal" and packet.evidence.get("principal_kind") == "ai_agent":
+        return REGISTRAR
+    return ENFORCER
+
+
+def sync_ledger(
+    path: Path,
+    graph: TrustGraph | None = None,
+    clock: Clock = utc_now,
+) -> tuple[list[AuditEvent], LogState]:
+    """Append every derived step that the current log and estate now justify."""
+
+    estate = graph if graph is not None else contoso()
+    events = load_events(path)
+    created: list[AuditEvent] = []
+    current = events
+    for _ in range(12):
+        state = replay(current)
+        batch = _due(estate, state, clock, len(current))
+        if not batch:
+            break
+        current = current + batch
+        created.extend(batch)
+    else:
+        raise RuntimeError("audit log did not settle")
+    append_events(path, created)
+    return current, replay(current)
+
+
+def views(state: LogState) -> tuple[TaskView, ...]:
+    items: list[TaskView] = []
+    for record in state.records.values():
+        status = _status(record, state)
+        decision = state.granted.get(record.id) or state.denied.get(record.id)
+        via = ""
+        decided_by = ""
+        if decision is not None:
+            decided_by = decision.actor
+            via = str((decision.data or {}).get("via", ""))
+        related = tuple(
+            event.id
+            for event in related_decisions(state.events, record.rule_id, exclude_request=record.id)
+        ) if record.rule_id else ()
+        items.append(
+            TaskView(
+                id=record.id,
+                agent=record.agent,
+                task=record.task,
+                summary=record.summary,
+                action=record.action,
+                rollback=record.rollback,
+                recommendation=record.recommendation,
+                score=record.score,
+                status=status,
+                sources=record.sources,
+                related=related,
+                decided_by=decided_by,
+                via=via,
+                packet_id=record.packet_id,
+                rule_id=record.rule_id,
+            )
+        )
+    items.sort(key=lambda item: (_agent_order(item.agent), -(item.score or 0), item.id))
+    return tuple(items)
+
+
+def authorize_task(
+    path: Path,
+    target: str,
+    *,
+    full: bool,
+    by: str,
+    reason: str = "",
+    graph: TrustGraph | None = None,
+    clock: Clock = utc_now,
+) -> LogState:
+    actor = _require_actor(by)
+    sync_ledger(path, graph, clock)
+    state = replay(load_events(path))
+    if full:
+        _authorize_full(path, state, target, actor, reason, clock)
+    else:
+        _authorize_one(path, state, target, actor, reason, clock)
+    _, settled = sync_ledger(path, graph, clock)
+    return settled
+
+
+def deny_task(
+    path: Path,
+    request_id: str,
+    *,
+    by: str,
+    reason: str,
+    graph: TrustGraph | None = None,
+    clock: Clock = utc_now,
+) -> LogState:
+    actor = _require_actor(by)
+    if not reason.strip():
+        raise AuthorizationError("A denial needs a reason. That reason is part of the audit log.")
+    sync_ledger(path, graph, clock)
+    state = replay(load_events(path))
+    record = state.records.get(request_id)
+    if record is None or _status(record, state) != "pending":
+        message = _decision_error(state, request_id)
+        _write_rejection(path, state, actor, request_id, message, clock)
+        raise AuthorizationError(message)
+    _append_new(
+        path,
+        state,
+        clock,
+        agent=record.agent,
+        kind="authorization_denied",
+        message=f"Denied this task. {reason.strip()}",
+        actor=actor,
+        request_id=record.id,
+        sources=record.sources,
+        data={
+            "via": "human",
+            "reason": reason.strip(),
+            "rule_id": record.rule_id,
+            "recommendation": record.recommendation,
+        },
+    )
+    sync_ledger(path, graph, clock)
+    return replay(load_events(path))
+
+
+def packet_authorization(state: LogState) -> dict[str, TaskView]:
+    """Map a ranked packet id to the agent request that owns it."""
+
+    found: dict[str, TaskView] = {}
+    for item in views(state):
+        if item.packet_id:
+            found[item.packet_id] = item
+    return found
+
+
+def replay(events: list[AuditEvent]) -> LogState:
+    state = LogState(events=list(events))
+    for event in events:
+        data = event.data or {}
+        if event.kind == "task_suggested":
+            state.records[event.request_id] = TaskRecord(
+                id=event.request_id,
+                agent=event.agent,
+                task=str(data.get("task", "")),
+                summary=str(data.get("summary", "")),
+                action=str(data.get("action", "")),
+                rollback=str(data.get("rollback", "")),
+                depends_on=tuple(str(item) for item in data.get("depends_on", [])),
+                ready_when=str(data.get("ready_when", "accepted")),
+                recommendation=str(data.get("recommendation", "")),
+                score=_optional_int(data.get("score")),
+                packet_id=str(data.get("packet_id", "")),
+                rule_id=str(data.get("rule_id", "")),
+                sources=event.sources,
+                impact=str(data.get("impact", "")),
+            )
+        elif event.kind == "authorization_requested":
+            state.requested.add(event.request_id)
+        elif event.kind == "authorization_granted":
+            state.granted[event.request_id] = event
+        elif event.kind == "authorization_denied":
+            state.denied[event.request_id] = event
+        elif event.kind == "full_task_authorized":
+            target = str(data.get("target_agent", event.agent))
+            state.full_grants[target] = event
+        elif event.kind == "task_accepted":
+            state.accepted.add(event.request_id)
+    return state
+
+
+def _authorize_one(
+    path: Path,
+    state: LogState,
+    target: str,
+    actor: str,
+    reason: str,
+    clock: Clock,
+) -> None:
+    if target in AGENTS:
+        message = (
+            f"{target} is an agent, not a single task. "
+            f"Authorize one request id, or authorize the full task with --full."
+        )
+        _write_rejection(path, state, actor, target, message, clock)
+        raise AuthorizationError(message)
+    record = state.records.get(target)
+    if record is None or _status(record, state) != "pending":
+        message = _decision_error(state, target)
+        _write_rejection(path, state, actor, target, message, clock)
+        raise AuthorizationError(message)
+    data: dict[str, Any] = {
+        "via": "human",
+        "rule_id": record.rule_id,
+        "recommendation": record.recommendation,
+    }
+    if reason.strip():
+        data["reason"] = reason.strip()
+    message = "Authorized this task."
+    if reason.strip():
+        message = f"Authorized this task. {reason.strip()}"
+    _append_new(
+        path,
+        state,
+        clock,
+        agent=record.agent,
+        kind="authorization_granted",
+        message=message,
+        actor=actor,
+        request_id=record.id,
+        sources=record.sources,
+        data=data,
+    )
+
+
+def _authorize_full(
+    path: Path,
+    state: LogState,
+    target: str,
+    actor: str,
+    reason: str,
+    clock: Clock,
+) -> None:
+    if target not in AGENTS:
+        message = (
+            f"The full-task option applies to an agent: {', '.join(AGENTS)}. "
+            f"Authorize one request without --full."
+        )
+        _write_rejection(path, state, actor, target, message, clock)
+        raise AuthorizationError(message)
+    if target in state.full_grants:
+        previous = state.full_grants[target].id
+        message = f"{target} already has a full-task authorization ({previous})."
+        _write_rejection(path, state, actor, target, message, clock)
+        raise AuthorizationError(message)
+    data: dict[str, Any] = {"target_agent": target, "via": "full_task"}
+    if reason.strip():
+        data["reason"] = reason.strip()
+    message = f"Authorized the full {target} task. Later {target} requests are covered by this decision."
+    if reason.strip():
+        message = f"{message} {reason.strip()}"
+    _append_new(
+        path,
+        state,
+        clock,
+        agent=target,
+        kind="full_task_authorized",
+        message=message,
+        actor=actor,
+        request_id="",
+        data=data,
+    )
+
+
+def _due(graph: TrustGraph, state: LogState, clock: Clock, existing: int) -> list[AuditEvent]:
+    specs = _missing_suggestions(graph, state)
+    events: list[AuditEvent] = []
+    cursor = existing
+    for spec in specs:
+        events.append(_event(cursor, clock, **spec))
+        cursor += 1
+    imagined = replay(state.events + events)
+    for record in _ordered_records(imagined):
+        status = _status(record, imagined)
+        if status == "pending" and record.id not in imagined.requested:
+            events.append(
+                _event(
+                    cursor,
+                    clock,
+                    agent=record.agent,
+                    kind="authorization_requested",
+                    message="Waiting on a person. Authorize this request, or authorize the agent's full task.",
+                    actor=record.agent,
+                    request_id=record.id,
+                    sources=record.sources,
+                )
+            )
+            cursor += 1
+            continue
+        if (
+            status == "authorized"
+            and record.id not in imagined.granted
+            and record.agent in imagined.full_grants
+        ):
+            grant = imagined.full_grants[record.agent]
+            events.append(
+                _event(
+                    cursor,
+                    clock,
+                    agent=record.agent,
+                    kind="authorization_granted",
+                    message=f"Covered by the full-task authorization {grant.id} from {grant.actor}.",
+                    actor=grant.actor,
+                    request_id=record.id,
+                    sources=record.sources + (grant.id,),
+                    data={
+                        "via": "full_task",
+                        "full_grant_event": grant.id,
+                        "rule_id": record.rule_id,
+                        "recommendation": record.recommendation,
+                    },
+                )
+            )
+            cursor += 1
+    accepted_state = replay(state.events + events)
+    for record in _ordered_records(accepted_state):
+        if record.id in accepted_state.granted and record.id not in accepted_state.accepted:
+            if record.id in accepted_state.denied:
+                continue
+            events.append(_acceptance(cursor, clock, graph, accepted_state, record))
+            cursor += 1
+    return events
+
+
+def _missing_suggestions(graph: TrustGraph, state: LogState) -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+    if MAP_ID not in state.records:
+        specs.append(_map_suggestion(graph))
+    if MAP_ID in state.accepted and RANK_ID not in state.records:
+        specs.append(_rank_suggestion(state))
+    rank_accept = _accept_event(state, RANK_ID)
+    if rank_accept is not None and RANK_ID in state.accepted:
+        packets = rank_accept.data.get("packets", []) if rank_accept.data else []
+        for packet in packets:
+            request_id = f"{packet['owner']}:{packet['id']}"
+            if request_id in state.records:
+                continue
+            specs.append(_gap_suggestion(packet, rank_accept.id, state))
+    for record in _ordered_records(state):
+        if record.agent == EVIDENCE:
+            continue
+        if not _is_decided(record.id, state):
+            continue
+        evidence_request = f"evidence:{record.id}"
+        if evidence_request in state.records:
+            continue
+        specs.append(_evidence_suggestion(record, state))
+    return specs
+
+
+def _map_suggestion(graph: TrustGraph) -> dict[str, Any]:
+    return dict(
+        agent=CARTOGRAPHER,
+        kind="task_suggested",
+        message=f"Suggest mapping the {graph.name} estate. No earlier map is in the audit log.",
+        actor=CARTOGRAPHER,
+        request_id=MAP_ID,
+        data={
+            "task": AGENT_TASK[CARTOGRAPHER],
+            "summary": f"Publish principals, resources, and grants for {graph.name}.",
+            "action": f"Read the {graph.name} estate and write the map into the audit log.",
+            "rollback": "The published map stays in the log. Later tasks do not run from a map that was not authorized.",
+            "depends_on": [],
+            "ready_when": "accepted",
+            "recommendation": "required",
+            "impact": graph.name,
+        },
+    )
+
+
+def _rank_suggestion(state: LogState) -> dict[str, Any]:
+    source = _accept_event(state, MAP_ID)
+    source_id = "" if source is None else source.id
+    return dict(
+        agent=ASSESSOR,
+        kind="task_suggested",
+        message="Suggest ranking the mapped paths. The map acceptance is the source.",
+        actor=ASSESSOR,
+        request_id=RANK_ID,
+        sources=(source_id,) if source_id else (),
+        data={
+            "task": AGENT_TASK[ASSESSOR],
+            "summary": "Score every path and record which agent owns each gap.",
+            "action": "Write the ranked gaps into the audit log for the registrar and the enforcer.",
+            "rollback": "Leave the ranking in the log. Do not open gap tasks from a ranking that was not authorized.",
+            "depends_on": [MAP_ID],
+            "ready_when": "accepted",
+            "recommendation": "required",
+            "impact": "every path in the mapped estate",
+        },
+    )
+
+
+def _gap_suggestion(packet: dict[str, Any], rank_event_id: str, state: LogState) -> dict[str, Any]:
+    rule_id = str(packet["rule_id"])
+    prior = related_decisions(state.events, rule_id)
+    sources = (rank_event_id, *(event.id for event in prior))
+    prior_note = ""
+    if prior:
+        cited = ", ".join(f"{event.id} {event.kind}" for event in prior)
+        prior_note = f" Earlier decisions on {rule_id}: {cited}."
+    owner = str(packet["owner"])
+    request_id = f"{owner}:{packet['id']}"
+    return dict(
+        agent=owner,
+        kind="task_suggested",
+        message=f"Suggest {packet['title']}.{prior_note}",
+        actor=owner,
+        request_id=request_id,
+        sources=sources,
+        data={
+            "task": AGENT_TASK[owner],
+            "summary": packet["summary"],
+            "action": packet["action"],
+            "rollback": packet["rollback"],
+            "impact": packet["impact"],
+            "depends_on": [RANK_ID],
+            "ready_when": "accepted",
+            "recommendation": packet["recommendation"],
+            "score": packet["score"],
+            "packet_id": packet["id"],
+            "rule_id": rule_id,
+        },
+    )
+
+
+def _evidence_suggestion(record: TaskRecord, state: LogState) -> dict[str, Any]:
+    decision = state.denied.get(record.id) or state.granted.get(record.id)
+    decision_id = "" if decision is None else decision.id
+    outcome = "denied" if record.id in state.denied else "authorized"
+    actor = "" if decision is None else decision.actor
+    return dict(
+        agent=EVIDENCE,
+        kind="task_suggested",
+        message=(
+            f"Suggest recording that {record.id} was {outcome}"
+            + (f" by {actor}" if actor else "")
+            + "."
+        ),
+        actor=EVIDENCE,
+        request_id=f"evidence:{record.id}",
+        sources=(decision_id,) if decision_id else (),
+        data={
+            "task": AGENT_TASK[EVIDENCE],
+            "summary": f"Record the {outcome} decision on {record.id} for later agents to read.",
+            "action": (
+                f"Write an audit record that {actor or 'a person'} {outcome} {record.id}. "
+                f"Include the rollback: {record.rollback}"
+            ),
+            "rollback": f"The record stays in the log. Mark evidence:{record.id} as the retained copy.",
+            "depends_on": [record.id],
+            "ready_when": "decided",
+            "recommendation": "required",
+            "impact": record.id,
+            "subject_request": record.id,
+            "outcome": outcome,
+        },
+    )
+
+
+def _acceptance(
+    cursor: int,
+    clock: Clock,
+    graph: TrustGraph,
+    state: LogState,
+    record: TaskRecord,
+) -> AuditEvent:
+    data: dict[str, Any] = {"applied": False}
+    if record.id == MAP_ID:
+        message = (
+            f"Mapped {graph.name}: {len(graph.principals)} principals, "
+            f"{len(graph.resources)} resources, {len(graph.grants)} paths."
+        )
+        data.update(
+            {
+                "estate": graph.name,
+                "principals": len(graph.principals),
+                "resources": len(graph.resources),
+                "paths": len(graph.grants),
+            }
+        )
+    elif record.id == RANK_ID:
+        packets = [_packet_source(packet) for packet in assess(graph).packets]
+        top = packets[0]["title"] if packets else "no gaps"
+        message = f"Ranked {len(packets)} gaps. The first is {top}."
+        data["packets"] = packets
+    else:
+        message = f"Accepted {record.id}. The tenant was not changed."
+        data.update(
+            {
+                "action": record.action,
+                "rollback": record.rollback,
+                "rule_id": record.rule_id,
+                "recommendation": record.recommendation,
+            }
+        )
+    return _event(
+        cursor,
+        clock,
+        agent=record.agent,
+        kind="task_accepted",
+        message=message,
+        actor=record.agent,
+        request_id=record.id,
+        sources=record.sources,
+        data=data,
+    )
+
+
+def _packet_source(packet: DecisionPacket) -> dict[str, Any]:
+    owner = owner_for(packet)
+    return {
+        "id": packet.id,
+        "rule_id": packet.rule_id,
+        "owner": owner,
+        "title": packet.title,
+        "summary": packet.summary,
+        "action": packet.action,
+        "rollback": packet.rollback,
+        "impact": packet.impact,
+        "recommendation": packet.disposition.value,
+        "score": packet.score,
+        "ai_reachable": packet.ai_reachable,
+    }
+
+
+def _status(record: TaskRecord, state: LogState) -> str:
+    if record.id in state.denied:
+        return "denied"
+    if record.id in state.granted or record.id in state.accepted:
+        return "authorized"
+    if not _deps_ready(record, state):
+        return "blocked"
+    if record.agent in state.full_grants:
+        return "authorized"
+    return "pending"
+
+
+def _deps_ready(record: TaskRecord, state: LogState) -> bool:
+    for dependency in record.depends_on:
+        if record.ready_when == "decided":
+            if not _is_decided(dependency, state):
+                return False
+        elif dependency not in state.accepted:
+            return False
+    return True
+
+
+def _is_decided(request_id: str, state: LogState) -> bool:
+    if request_id in state.denied:
+        return True
+    return request_id in state.accepted
+
+
+def _accept_event(state: LogState, request_id: str) -> AuditEvent | None:
+    for event in reversed(state.events):
+        if event.kind == "task_accepted" and event.request_id == request_id:
+            return event
+    return None
+
+
+def _ordered_records(state: LogState) -> list[TaskRecord]:
+    return sorted(state.records.values(), key=lambda record: (_agent_order(record.agent), -(record.score or 0), record.id))
+
+
+def _agent_order(agent: str) -> int:
+    try:
+        return AGENTS.index(agent)
+    except ValueError:
+        return len(AGENTS)
+
+
+def _decision_error(state: LogState, request_id: str) -> str:
+    record = state.records.get(request_id)
+    if record is None:
+        if request_id == RANK_ID:
+            return "assessor:rank is not in the log yet. The assessor suggests it after the map is authorized."
+        if request_id.startswith("registrar:") or request_id.startswith("enforcer:"):
+            return (
+                f"{request_id} is not in the log yet. "
+                "That agent suggests it after the assessor is authorized to rank."
+            )
+        if request_id.startswith("evidence:"):
+            return f"{request_id} is not in the log yet. Evidence suggests a record after the subject is decided."
+        return f"{request_id} is not in the audit log."
+    status = _status(record, state)
+    if status == "authorized":
+        return f"{request_id} is already authorized."
+    if status == "denied":
+        return f"{request_id} is already denied."
+    if status == "blocked":
+        waiting = ", ".join(record.depends_on)
+        return f"{request_id} is blocked until {waiting} is recorded in the audit log."
+    return f"{request_id} is not waiting for a decision."
+
+
+def _write_rejection(
+    path: Path,
+    state: LogState,
+    actor: str,
+    request_id: str,
+    message: str,
+    clock: Clock,
+) -> None:
+    _append_new(
+        path,
+        state,
+        clock,
+        agent="human",
+        kind="authorization_rejected",
+        message=message,
+        actor=actor,
+        request_id=request_id,
+    )
+
+
+def _append_new(
+    path: Path,
+    state: LogState,
+    clock: Clock,
+    **kwargs: Any,
+) -> AuditEvent:
+    event = _event(len(state.events), clock, **kwargs)
+    append_events(path, [event])
+    state.events.append(event)
+    return event
+
+
+def _event(cursor: int, clock: Clock, **kwargs: Any) -> AuditEvent:
+    sources = kwargs.pop("sources", ())
+    data = kwargs.pop("data", None)
+    return AuditEvent(
+        id=next_event_id(cursor),
+        at=clock(),
+        sources=tuple(sources),
+        data=data,
+        **kwargs,
+    )
+
+
+def _require_actor(by: str) -> str:
+    actor = by.strip()
+    if not actor:
+        raise AuthorizationError("Authorization needs the person's name in --by.")
+    return actor
+
+
+def render_queue(state: LogState, *, include_closed: bool = False) -> str:
+    """Human view of the tasks that are waiting, grouped by agent."""
+
+    chosen = [
+        item
+        for item in views(state)
+        if include_closed or item.status == "pending"
+    ]
+    lines = [
+        "Authorization queue",
+        "Each agent asks for its own tasks. A person authorizes one request,",
+        "or authorizes that agent's full task with --full.",
+        "Authorizing records the decision. It does not change a tenant.",
+        "",
+    ]
+    if not chosen:
+        lines.append("No task is waiting for a person.")
+        lines.append("")
+        return "\n".join(lines)
+    current_agent = ""
+    for item in chosen:
+        if item.agent != current_agent:
+            current_agent = item.agent
+            lines.append(f"{item.agent}")
+            lines.append(f"  {AGENT_TASK[item.agent]}")
+        score = "" if item.score is None else f"  score {item.score}"
+        advice = "" if item.recommendation in {"", "required"} else f"  recommend {item.recommendation}"
+        via = f"  via {item.via}" if item.via else ""
+        lines.append(f"  {item.status}  {item.id}{advice}{score}{via}")
+        lines.append(f"    {item.summary}")
+        lines.append(f"    Action: {item.action}")
+        lines.append(f"    Rollback: {item.rollback}")
+        if item.sources:
+            lines.append(f"    Sources: {', '.join(item.sources)}")
+        if item.related:
+            lines.append(f"    Earlier decisions on {item.rule_id}: {', '.join(item.related)}")
+        if item.decided_by:
+            lines.append(f"    Decided by: {item.decided_by}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)

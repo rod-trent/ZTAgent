@@ -1,4 +1,4 @@
-"""Turn rule hits into ranked decision packets. This slice does not apply them."""
+"""Turn rule hits into ranked packets the owning agent can ask a person to authorize."""
 
 from __future__ import annotations
 

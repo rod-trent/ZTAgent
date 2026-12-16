@@ -1,50 +1,88 @@
 # ZTAgent
 
-ZTAgent ranks the access paths an automated attacker or a compromised agent would use first, and it writes a decision packet for each one. The packet says whether the charter would auto-close the gap, ask a person, or watch it, and it includes the rollback.
+ZTAgent is five agents that share one trust graph and one audit log. Each agent has one job. It suggests a task only when the log gives it a source, and it waits until a person authorizes that task.
 
-This repository is the read-only assessor. It runs on a fictional Contoso estate so the ranking can be judged before a directory is connected. Nothing in the tenant is changed, because there is no tenant connector yet.
+A person authorizes one request at a time. Authorizing an agent's whole task is an option (`--full`), and it covers that agent only. The audit log is the narrative a person reads and the source the agents read when they suggest the next task or cite an earlier decision.
 
-The design of the control loop is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Thresholds live in `ztagent/policy.py`. The code is the authority when this page and the code disagree.
+The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Thresholds live in `ztagent/policy.py`.
 
 ## Run
 
 From the repository root, with Python 3.11 or newer:
 
 ```powershell
-python -m unittest discover -s tests -v
-python -m ztagent assess
-python -m ztagent assess --json
-python -m ztagent graph
+python -m ztagent demo
 ```
 
-A finding is a successful assessment. The process exits 0 when it can rank the estate.
+That opens a local page for the Contoso simulation. The cartographer asks first. After a person allows the map, the assessor asks to rank. Each gap then belongs to the registrar or the enforcer. Authorize one task, or authorize that agent's full task. The audit log on the page is the same source the agents read. The browser keeps that log for the page.
+
+## Host on Vercel
+
+`public/` is the page and `api/demo.py` is the function. Each request carries the audit log, and the function returns the updated log. A Vercel function does not keep a file between calls, so two visitors never share one simulation.
+
+In the Vercel project, set the framework preset to Other and leave the build command empty. A push to the branch that project tracks redeploys this page.
+
+The command-line queue is the same simulation:
+
+```powershell
+python -m unittest discover -s tests -v
+python -m ztagent requests
+python -m ztagent authorize cartographer:map --by "Ada Lopez"
+python -m ztagent authorize assessor:rank --by "Ada Lopez"
+python -m ztagent authorize registrar:agent_as_human:g-copilot-finance --by "Ada Lopez"
+python -m ztagent authorize enforcer --full --by "Ada Lopez" --reason "Cover the access changes in this review."
+python -m ztagent audit
+python -m ztagent audit --json --agent evidence --after evt-0004
+python -m ztagent assess
+```
+
+The audit log is `.ztagent/audit.jsonl`. Pass `--ledger` to write it somewhere else. Authorizing a task records the decision. It does not change a tenant.
+
+## Agents
+
+| Agent | Task |
+| --- | --- |
+| Cartographer | Map principals, resources, and grants |
+| Assessor | Rank every path and hand each gap to the agent that owns it |
+| Registrar | AI agents: own identity, scoped tools, and an owner |
+| Enforcer | Consents, standing privilege, credentials, exceptions, attestation |
+| Evidence | Record each human decision for the other agents to read |
+
+The registrar owns gaps about AI principals. The enforcer owns access changes. Neither one appears in the queue until the assessor's ranking is in the log.
 
 ## What the demo ranks first
 
-1. **Contoso Research Copilot** writing the finance workbook and reading the executive mailbox as Ada Lopez. The packet says to give the agent its own workload identity and a scoped tool grant.
-2. **Fabric MCP Gateway**, which has its own identity and received write access to every SharePoint site yesterday.
-3. **Legacy Sync**, an ownerless app that was used yesterday, with directory write and a 400-day secret. The secret is rotated, not disabled, because the path is live.
+After the map and the ranking are authorized:
 
-Lower in the list, the charter marks colder work as auto: an unused standing Global Administrator, a cold mailbox consent, a cold credential, and a vendor exception that already ended. Ada Lopez holds the same Global Administrator role just-in-time, and that path stays clear. So does Nightly ETL, an attested managed identity with a selected file scope.
+1. **Contoso Research Copilot** writing the finance workbook as Ada Lopez. The registrar asks for a workload identity. Authorizing that request does not authorize the same copilot's mailbox task.
+2. **Fabric MCP Gateway**, which received write access to every SharePoint site yesterday.
+3. **Legacy Sync**, an ownerless app with directory write and a 400-day secret. The enforcer recommends rotation because the path is still live.
+
+Cold and expired paths are recommended as safe to authorize. That recommendation still waits for a person, unless the person used `--full` for the enforcer. Ada Lopez's just-in-time Global Administrator stays clear.
 
 ## Charter
 
-| Packet | When it is used |
-| --- | --- |
-| Auto | An exception is already expired, or a path is at least 90 days old and unused for 90 days. That covers a standing privileged role, a broad consent on sensitive data, and a secret older than 90 days. |
-| Approve | The live version of those gaps. Also an agent using a person's grants, a broad agent tool opened within 7 days, sensitive access without attestation, and an ownerless non-human that can reach sensitive data and is past 14 days. |
-| Watch | An ownerless non-human still inside 14 days, or an older one that cannot reach sensitive data. |
+The recommendation is advice. The authorization is the decision.
 
-Auto in this slice is a label. The report lists those packets under "Auto recommendations (not applied)." Write-back is a later slice, and it stays inside this charter.
+| Recommendation | When the agent uses it |
+| --- | --- |
+| Auto | An exception is already expired, or a path is at least 90 days old and unused for 90 days. |
+| Approve | The live version of those gaps, an agent using a person's grants, a new broad agent tool, unattested sensitive access, or an ownerless non-human past 14 days that can reach sensitive data. |
+| Watch | An ownerless non-human still inside 14 days, or an older one that cannot reach sensitive data. |
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
+| `ztagent/agents.py` | The five agents, their suggestions, and authorization |
+| `ztagent/auditlog.py` | Append-only decision source |
 | `ztagent/models.py` | Principals, resources, grants, packets |
 | `ztagent/policy.py` | Charter thresholds and what "broad" means |
 | `ztagent/rules.py` | Gap rules |
 | `ztagent/score.py` | Ordinal blast-radius score |
-| `ztagent/engine.py` | Rank, mark AI-reachable paths, list clear grants |
+| `ztagent/engine.py` | Rank paths once the assessor is authorized |
 | `ztagent/demo.py` | Contoso estate |
-| `docs/ARCHITECTURE.md` | Why the loop is shaped this way |
+| `ztagent/webapp.py` | Page payload and the stateless demo step |
+| `public/` | Demo page |
+| `api/demo.py` | Vercel function for that page |
+| `docs/ARCHITECTURE.md` | Why the agents share one log |

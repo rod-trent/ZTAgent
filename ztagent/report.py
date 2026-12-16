@@ -10,10 +10,14 @@ from ztagent.policy import COLD_DAYS, DRIFT_DAYS, OWNER_GRACE_DAYS, SECRET_MAX_D
 from ztagent.version import __version__
 
 
-def render(assessment: Assessment) -> str:
+def render(
+    assessment: Assessment,
+    authorizations: dict[str, dict[str, str]] | None = None,
+) -> str:
     lines = [
         assessment.estate,
-        "Read-only assessment. Packets are recommendations. Nothing was changed.",
+        "Ranked after the assessor was authorized. Each packet is one agent's task.",
+        "A person authorizes the task. Nothing was changed in a tenant.",
         "",
         f"Principals: {assessment.principals}",
         f"Resources: {assessment.resources}",
@@ -26,8 +30,8 @@ def render(assessment: Assessment) -> str:
     if not assessment.packets:
         lines.append("  No gaps on this estate.")
     for rank, packet in enumerate(assessment.packets, start=1):
-        lines.extend(_packet_lines(rank, packet))
-    lines.extend(["", "Auto recommendations (not applied)"])
+        lines.extend(_packet_lines(rank, packet, (authorizations or {}).get(packet.id)))
+    lines.extend(["", "Recommended as safe to authorize"])
     lines.extend(_index(assessment, Disposition.AUTO))
     lines.extend(["", "Watch"])
     lines.extend(_index(assessment, Disposition.WATCH))
@@ -44,7 +48,10 @@ def render(assessment: Assessment) -> str:
     return "\n".join(lines)
 
 
-def to_json(assessment: Assessment) -> str:
+def to_json(
+    assessment: Assessment,
+    authorizations: dict[str, dict[str, str]] | None = None,
+) -> str:
     payload = {
         "estate": assessment.estate,
         "mode": assessment.mode,
@@ -63,7 +70,10 @@ def to_json(assessment: Assessment) -> str:
             "ai_reachable_packets": assessment.ai_reachable_packets,
             "clear_paths": len(assessment.clear_paths),
         },
-        "packets": [_packet_dict(rank, packet) for rank, packet in enumerate(assessment.packets, start=1)],
+        "packets": [
+            _packet_dict(rank, packet, (authorizations or {}).get(packet.id))
+            for rank, packet in enumerate(assessment.packets, start=1)
+        ],
         "clear_paths": [
             {
                 "grant_id": path.grant_id,
@@ -78,11 +88,15 @@ def to_json(assessment: Assessment) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def _packet_lines(rank: int, packet: DecisionPacket) -> list[str]:
+def _packet_lines(
+    rank: int,
+    packet: DecisionPacket,
+    authorization: dict[str, str] | None,
+) -> list[str]:
     reach = "ai-reachable" if packet.ai_reachable else "session-bound"
     factors = "  ".join(f"{name}={points}" for name, points in packet.factors)
     evidence = "  ".join(f"{key}={value}" for key, value in packet.evidence.items())
-    return [
+    lines = [
         "",
         f"{rank}  {packet.disposition.value}  {packet.score}  {reach}",
         f"   {packet.id}",
@@ -94,6 +108,12 @@ def _packet_lines(rank: int, packet: DecisionPacket) -> list[str]:
         f"   Factors: {factors}",
         f"   Evidence: {evidence}",
     ]
+    if authorization:
+        lines.append(
+            f"   Agent: {authorization['agent']}  "
+            f"Authorization: {authorization['status']}  {authorization['request_id']}"
+        )
+    return lines
 
 
 def _index(assessment: Assessment, disposition: Disposition) -> list[str]:
@@ -103,8 +123,12 @@ def _index(assessment: Assessment, disposition: Disposition) -> list[str]:
     return [f"  {packet.id}  {packet.title}" for packet in matched]
 
 
-def _packet_dict(rank: int, packet: DecisionPacket) -> dict[str, Any]:
-    return {
+def _packet_dict(
+    rank: int,
+    packet: DecisionPacket,
+    authorization: dict[str, str] | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "rank": rank,
         "id": packet.id,
         "rule_id": packet.rule_id,
@@ -123,3 +147,8 @@ def _packet_dict(rank: int, packet: DecisionPacket) -> dict[str, Any]:
         "resource_id": packet.resource_id,
         "executed": packet.executed,
     }
+    if authorization:
+        payload["agent"] = authorization["agent"]
+        payload["authorization"] = authorization["status"]
+        payload["request_id"] = authorization["request_id"]
+    return payload

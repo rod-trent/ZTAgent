@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZTAgent demo</title>
+  <link rel="stylesheet" href="/demo.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">ZT</span>
+      <div>
+        <p class="eyebrow">Simulated Contoso estate</p>
+        <h1>Five agents. A person on every task.</h1>
+      </div>
+    </div>
+    <form class="identity" id="identity">
+      <label for="actor">Authorizing as</label>
+      <input id="actor" name="actor" value="Ada Lopez" autocomplete="name">
+      <label for="note">Note</label>
+      <input id="note" name="note" placeholder="Optional reason">
+      <button type="button" id="reset">Reset simulation</button>
+    </form>
+  </header>
+
+  <p class="hint" id="hint" aria-live="polite">Loading the simulation.</p>
+  <p class="mapstat" id="mapstat" hidden></p>
+  <p class="banner" id="banner" hidden role="alert"></p>
+
+  <ol class="agents" id="agents"></ol>
+
+  <main>
+    <section class="queue" aria-labelledby="queue-title">
+      <div class="section-head">
+        <h2 id="queue-title">Authorization queue</h2>
+        <p>One request is the default. Full task covers only that agent, including requests it suggests later.</p>
+      </div>
+      <div id="queue"></div>
+      <div id="clear"></div>
+    </section>
+    <section class="audit" aria-labelledby="audit-title">
+      <div class="section-head">
+        <h2 id="audit-title">Audit log</h2>
+        <p>The narrative people read, and the source the next agent uses.</p>
+      </div>
+      <div id="audit-log"></div>
+    </section>
+  </main>
+
+  <footer>
+    <p>Simulated demo. Authorizing a task writes the audit log. It does not change a tenant.</p>
+  </footer>
+  <script src="/demo.js"></script>
+  <noscript>This demo needs JavaScript to talk to the local agent simulation.</noscript>
+</body>
+</html>

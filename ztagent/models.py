@@ -48,11 +48,11 @@ class Mechanism(str, Enum):
 
 
 class Disposition(str, Enum):
-    """What the charter allows the enforcer to do with a finding.
+    """The owning agent's recommendation. A person still authorizes the task.
 
-    auto: safe to apply later without a person, because the path is expired or cold.
-    approve: a person decides. The path is live, broad, or ambiguous.
-    watch: name an owner or wait out the grace window. No access change yet.
+    auto: the path is expired or cold, so the agent recommends authorizing it.
+    approve: the path is live, so the agent asks the person to decide the change.
+    watch: the agent asks the person to authorize an owner assignment or a wait.
     """
 
     AUTO = "auto"

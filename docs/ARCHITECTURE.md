@@ -2,28 +2,29 @@
 
 Zero Trust programs stall because they are run as inventories, rollouts, and exception reviews. Access changes every day. An automated attacker uses whatever path is open now: a standing admin role, an OAuth grant, a shared agent credential, an unmanaged copilot.
 
-ZTAgent is the control loop for that gap. It keeps a graph of every principal and every path to a resource, ranks the paths automation would use first, and emits a decision packet for each gap. The packet is the unit of work. A maturity score can be derived from the graph later. The daily backlog is the ranked list.
+ZTAgent is five agents on one trust graph. They rank the paths automation would use first, and each gap becomes a task a person authorizes. The audit log is the backlog a person reads and the source each agent reads before it suggests the next task.
 
 Time-to-trust is the measure that matters: how long a new or changed path stays open before it is verified, tightened, or removed. High blast-radius paths should be measured in minutes.
 
-## The loop
+## The agents
 
-One orchestrator, one graph, one charter.
+Five agents share one trust graph, one charter, and one audit log. Each agent has one job. It suggests its own tasks. A person authorizes each task before that agent performs it.
 
-1. **Map.** Humans, guests, workload identities, service principals, devices, apps, data, and AI agents. The edge that matters is who can reach what, through which grant, with what blast radius.
-2. **Judge.** Score each path for sensitivity, privilege, how easily automation can drive the principal, ownership, credential age, and whether the path is live or cold.
-3. **Act.** Safe, reversible changes run inside the charter. Everything else is a decision packet: the change, who it affects, and how to roll it back. A person approves high impact.
-4. **Prove.** Every decision is evidence. The loop can show what it recommended, what a person approved, and what it applied.
+The audit log is the source they share. A person reads it as a narrative. An agent reads the same events to see activity since the last event it processed, to suggest the next task, and to cite an earlier decision. A suggestion names the event ids it used. A later agent does not invent a task that the log does not support.
 
-Assume-breach uses the same graph. When a token or an agent is suspect, the packets already name the grants that credential can exercise.
-
-| Worker | Job in the full loop | This repository |
+| Agent | Task | Suggests a task when the log shows |
 | --- | --- | --- |
-| Cartographer | Keeps the graph current | The `TrustGraph` model. The demo fills it. A connector will fill the same objects. |
-| Assessor | Ranks gaps | `rules.py`, `score.py`, `engine.py` |
-| Enforcer | Applies the charter | Emits the packet and sets `executed` to false |
-| Registrar | Admits AI agents as principals | The agent rules: own identity, scoped tools, an owner |
-| Evidence | Writes the audit trail | The packet's action, rollback, factors, and evidence |
+| Cartographer | Map principals, resources, and grants | No map has been requested |
+| Assessor | Rank every path and name the owner of each gap | The cartographer's map was authorized and accepted |
+| Registrar | Give AI agents their own identity, scoped tools, and an owner | The assessor recorded a gap that belongs to an AI principal |
+| Enforcer | Change consents, standing privilege, credentials, exceptions, and attestation | The assessor recorded an access gap |
+| Evidence | Record the human decision for other agents to read | A task was authorized or denied |
+
+Authorizing a task records the decision and lets that agent write its result into the log. It does not change a tenant. The result is the source for the next agent. The registrar and the enforcer read the assessor's accepted ranking. They do not run a second scoring pass of their own.
+
+A person authorizes one request by default. `--full` is the option to authorize that agent's whole task: every current request, and every later request that agent suggests. A full grant for the enforcer does not cover the registrar. A second full grant for the same agent is rejected and the rejection is logged.
+
+The recommendation on a gap is still `auto`, `approve`, or `watch`. That is the agent's advice. `auto` means the path is expired or cold and the agent recommends authorizing the change. It does not skip the person.
 
 ## Charter
 
@@ -31,9 +32,9 @@ Thresholds are constants in `ztagent/policy.py`.
 
 A path is **cold** when it is at least 90 days old and has not been used for 90 days. A grant created this week is drift, even with no use yet, and it stays on approve. A secret older than 90 days is rotated when the principal is still in use, and disabled when the principal is cold. An ownerless non-human principal has 14 days to gain an owner before a sensitive path becomes an approve packet.
 
-| Disposition | Meaning |
+| Recommendation | What the agent tells the person |
 | --- | --- |
-| Auto | Expired exception. Cold standing privileged role. Cold broad consent on high or critical data. Cold secret past 90 days. |
+| Auto | Expired exception. Cold standing privileged role. Cold broad consent on high or critical data. Cold secret past 90 days. The agent recommends authorizing the change. |
 | Approve | Live versions of those gaps. Agent using a person's delegated grants. Broad agent tool opened within 7 days. Sensitive access without attestation. Ownerless non-human past 14 days that can reach sensitive or broad access. |
 | Watch | Ownerless non-human still inside 14 days, or an older ownerless principal with no sensitive path. |
 
@@ -78,15 +79,27 @@ A resource is an app, a data store, a directory role, or a tool, with a sensitiv
 
 A grant is the path: permission, mechanism, standing or just-in-time, age, last use, and an optional exception. Mechanisms are OAuth consent, directory role, group, delegated user, agent tool, and share.
 
+## Audit log
+
+`.ztagent/audit.jsonl` is append-only. Every suggestion, authorization request, grant, denial, rejection, and accepted task is an event. The human view is `python -m ztagent audit`. Agents use the same file as JSON:
+
+```powershell
+python -m ztagent audit --json --agent assessor --after evt-0004
+```
+
+`related_decisions` in `ztagent/auditlog.py` returns earlier grants and denials for a rule. A suggestion stores those event ids in `sources` when they already exist. The evidence agent cites the decision event for the record it asks to write.
+
+An accepted task sets `applied` to false. The log is the record of what a person allowed. Write-back to a directory is a later slice, and it will read this log rather than a second queue.
+
 ## This slice
 
-The demo estate in `ztagent/demo.py` is the test of the charter. `python -m ztagent assess` prints the ranked packets and states that nothing was changed.
+The demo estate in `ztagent/demo.py` is the test of the charter. `python -m ztagent requests` shows the task that is waiting. The ranked report stays hidden until a person authorizes the assessor.
 
 Next slices, in order:
 
-1. A read-only directory connector that builds the same `TrustGraph` from real identities, consents, and role assignments.
-2. Write-back for auto packets only, behind a dry run that stays on until an operator turns it off. Approve packets remain a person's decision.
-3. Device attestation, data sensitivity, and alert connectors, so assume-breach can start from a confirmed token theft and shrink the grants that token can use.
-4. Running ZTAgent itself as a workload identity with scoped permissions, no standing administrator, and a packet for every change it applies.
+1. A read-only directory connector. The cartographer asks a person before it reads a tenant, and it writes the map into the audit log.
+2. Write-back only for tasks a person authorized, including tasks covered by a full-task grant. The enforcer reads the grant event and records `applied: true` after the change.
+3. Device attestation, data sensitivity, and alert connectors, so a confirmed token theft becomes a new source event the enforcer can suggest from.
+4. Running each of these agents as a workload identity with scoped permissions, no standing administrator, and an audit event for every change it applies.
 
-The agent is the first principal that has to satisfy the charter.
+ZTAgent is the first principal that has to satisfy the charter.
