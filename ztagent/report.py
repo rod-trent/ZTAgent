@@ -1,0 +1,125 @@
+"""Human and JSON renderings of an assessment."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from ztagent.models import Assessment, DecisionPacket, Disposition
+from ztagent.policy import COLD_DAYS, DRIFT_DAYS, OWNER_GRACE_DAYS, SECRET_MAX_DAYS
+from ztagent.version import __version__
+
+
+def render(assessment: Assessment) -> str:
+    lines = [
+        assessment.estate,
+        "Read-only assessment. Packets are recommendations. Nothing was changed.",
+        "",
+        f"Principals: {assessment.principals}",
+        f"Resources: {assessment.resources}",
+        f"Paths: {assessment.paths}",
+        f"Packets: {len(assessment.packets)}",
+        f"AI-reachable packets: {assessment.ai_reachable_packets}",
+        "",
+        "Ranked packets",
+    ]
+    if not assessment.packets:
+        lines.append("  No gaps on this estate.")
+    for rank, packet in enumerate(assessment.packets, start=1):
+        lines.extend(_packet_lines(rank, packet))
+    lines.extend(["", "Auto recommendations (not applied)"])
+    lines.extend(_index(assessment, Disposition.AUTO))
+    lines.extend(["", "Watch"])
+    lines.extend(_index(assessment, Disposition.WATCH))
+    lines.extend(["", "Clear paths"])
+    if not assessment.clear_paths:
+        lines.append("  None")
+    for path in assessment.clear_paths:
+        posture = "standing" if path.standing else "just-in-time"
+        lines.append(
+            f"  {path.grant_id}  {path.principal_name} -> {path.resource_name}  "
+            f"{path.permission}  {posture}"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def to_json(assessment: Assessment) -> str:
+    payload = {
+        "estate": assessment.estate,
+        "mode": assessment.mode,
+        "version": __version__,
+        "charter": {
+            "cold_days": COLD_DAYS,
+            "owner_grace_days": OWNER_GRACE_DAYS,
+            "secret_max_days": SECRET_MAX_DAYS,
+            "drift_days": DRIFT_DAYS,
+        },
+        "counts": {
+            "principals": assessment.principals,
+            "resources": assessment.resources,
+            "paths": assessment.paths,
+            "packets": len(assessment.packets),
+            "ai_reachable_packets": assessment.ai_reachable_packets,
+            "clear_paths": len(assessment.clear_paths),
+        },
+        "packets": [_packet_dict(rank, packet) for rank, packet in enumerate(assessment.packets, start=1)],
+        "clear_paths": [
+            {
+                "grant_id": path.grant_id,
+                "principal_name": path.principal_name,
+                "resource_name": path.resource_name,
+                "permission": path.permission,
+                "standing": path.standing,
+            }
+            for path in assessment.clear_paths
+        ],
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def _packet_lines(rank: int, packet: DecisionPacket) -> list[str]:
+    reach = "ai-reachable" if packet.ai_reachable else "session-bound"
+    factors = "  ".join(f"{name}={points}" for name, points in packet.factors)
+    evidence = "  ".join(f"{key}={value}" for key, value in packet.evidence.items())
+    return [
+        "",
+        f"{rank}  {packet.disposition.value}  {packet.score}  {reach}",
+        f"   {packet.id}",
+        f"   {packet.title}",
+        f"   {packet.impact}",
+        f"   {packet.summary}",
+        f"   Action: {packet.action}",
+        f"   Rollback: {packet.rollback}",
+        f"   Factors: {factors}",
+        f"   Evidence: {evidence}",
+    ]
+
+
+def _index(assessment: Assessment, disposition: Disposition) -> list[str]:
+    matched = [packet for packet in assessment.packets if packet.disposition == disposition]
+    if not matched:
+        return ["  None"]
+    return [f"  {packet.id}  {packet.title}" for packet in matched]
+
+
+def _packet_dict(rank: int, packet: DecisionPacket) -> dict[str, Any]:
+    return {
+        "rank": rank,
+        "id": packet.id,
+        "rule_id": packet.rule_id,
+        "disposition": packet.disposition.value,
+        "score": packet.score,
+        "score_factors": [{"name": name, "points": points} for name, points in packet.factors],
+        "ai_reachable": packet.ai_reachable,
+        "title": packet.title,
+        "summary": packet.summary,
+        "action": packet.action,
+        "impact": packet.impact,
+        "rollback": packet.rollback,
+        "evidence": packet.evidence,
+        "grant_id": packet.grant_id,
+        "principal_id": packet.principal_id,
+        "resource_id": packet.resource_id,
+        "executed": packet.executed,
+    }

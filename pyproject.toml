@@ -1,0 +1,16 @@
+[project]
+name = "ztagent"
+version = "0.1.0"
+description = "Read-only Zero Trust path engine that ranks AI-reachable access and emits decision packets."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[project.scripts]
+ztagent = "ztagent.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ztagent*"]

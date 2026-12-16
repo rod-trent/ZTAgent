@@ -1,0 +1,220 @@
+"""Trust-graph types shared by the demo estate, later connectors, and the assessor."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class PrincipalKind(str, Enum):
+    HUMAN = "human"
+    GUEST = "guest"
+    SERVICE_PRINCIPAL = "service_principal"
+    WORKLOAD = "workload"
+    AI_AGENT = "ai_agent"
+    DEVICE = "device"
+
+
+class ResourceKind(str, Enum):
+    APP = "app"
+    DATA = "data"
+    DIRECTORY_ROLE = "directory_role"
+    TOOL = "tool"
+
+
+class Sensitivity(str, Enum):
+    LOW = "low"
+    MODERATE = "moderate"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+    @property
+    def weight(self) -> int:
+        return {
+            Sensitivity.LOW: 1,
+            Sensitivity.MODERATE: 2,
+            Sensitivity.HIGH: 4,
+            Sensitivity.CRITICAL: 8,
+        }[self]
+
+
+class Mechanism(str, Enum):
+    OAUTH_CONSENT = "oauth_consent"
+    DIRECTORY_ROLE = "directory_role"
+    GROUP = "group"
+    DELEGATED_USER = "delegated_user"
+    AGENT_TOOL = "agent_tool"
+    SHARE = "share"
+
+
+class Disposition(str, Enum):
+    """What the charter allows the enforcer to do with a finding.
+
+    auto: safe to apply later without a person, because the path is expired or cold.
+    approve: a person decides. The path is live, broad, or ambiguous.
+    watch: name an owner or wait out the grace window. No access change yet.
+    """
+
+    AUTO = "auto"
+    APPROVE = "approve"
+    WATCH = "watch"
+
+
+@dataclass(frozen=True)
+class AccessException:
+    """A temporary allowance recorded by a connector.
+
+    `expired` is the control. The engine does not parse `expires_on`, so a
+    connector owns the clock and the timezone. The date is evidence in the packet.
+    """
+
+    reason: str
+    owner_id: str
+    expires_on: str
+    expired: bool
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    name: str
+    kind: PrincipalKind
+    owner_id: str | None = None
+    strong_auth: bool = False
+    attested: bool = False
+    uses_human_delegation: bool = False
+    secret_age_days: int | None = None
+    last_used_days: int | None = None
+    created_days_ago: int = 0
+
+
+@dataclass(frozen=True)
+class Resource:
+    id: str
+    name: str
+    kind: ResourceKind
+    sensitivity: Sensitivity
+    owner_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Grant:
+    id: str
+    principal_id: str
+    resource_id: str
+    permission: str
+    mechanism: Mechanism
+    standing: bool = True
+    created_days_ago: int = 0
+    last_used_days: int | None = None
+    exception: AccessException | None = None
+
+
+@dataclass(frozen=True)
+class RuleHit:
+    """One charter rule matched. Scoring and ranking happen after this."""
+
+    rule_id: str
+    scope: str
+    disposition: Disposition
+    title: str
+    summary: str
+    action: str
+    impact: str
+    rollback: str
+    principal: Principal
+    grant: Grant | None = None
+    resource: Resource | None = None
+    evidence: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DecisionPacket:
+    """A recommendation. `executed` stays false until a later write-back slice."""
+
+    id: str
+    rule_id: str
+    disposition: Disposition
+    score: int
+    factors: tuple[tuple[str, int], ...]
+    ai_reachable: bool
+    title: str
+    summary: str
+    action: str
+    impact: str
+    rollback: str
+    evidence: dict[str, str]
+    grant_id: str | None
+    principal_id: str
+    resource_id: str | None
+    executed: bool = False
+
+
+@dataclass(frozen=True)
+class ClearPath:
+    """A grant whose principal and grant produced no packet."""
+
+    grant_id: str
+    principal_name: str
+    resource_name: str
+    permission: str
+    standing: bool
+
+
+@dataclass(frozen=True)
+class Assessment:
+    estate: str
+    mode: str
+    principals: int
+    resources: int
+    paths: int
+    packets: tuple[DecisionPacket, ...]
+    clear_paths: tuple[ClearPath, ...]
+
+    @property
+    def ai_reachable_packets(self) -> int:
+        return sum(1 for packet in self.packets if packet.ai_reachable)
+
+
+@dataclass
+class TrustGraph:
+    """Principals, resources, and the grants that connect them.
+
+    Connectors build this object. Rules only read it.
+    """
+
+    name: str
+    principals: dict[str, Principal] = field(default_factory=dict)
+    resources: dict[str, Resource] = field(default_factory=dict)
+    grants: dict[str, Grant] = field(default_factory=dict)
+
+    def add_principal(self, principal: Principal) -> None:
+        if principal.id in self.principals:
+            raise ValueError(f"duplicate principal {principal.id}")
+        self.principals[principal.id] = principal
+
+    def add_resource(self, resource: Resource) -> None:
+        if resource.id in self.resources:
+            raise ValueError(f"duplicate resource {resource.id}")
+        self.resources[resource.id] = resource
+
+    def add_grant(self, grant: Grant) -> None:
+        if grant.id in self.grants:
+            raise ValueError(f"duplicate grant {grant.id}")
+        if grant.principal_id not in self.principals:
+            raise KeyError(f"unknown principal {grant.principal_id}")
+        if grant.resource_id not in self.resources:
+            raise KeyError(f"unknown resource {grant.resource_id}")
+        self.grants[grant.id] = grant
+
+    def principal(self, principal_id: str) -> Principal:
+        try:
+            return self.principals[principal_id]
+        except KeyError as exc:
+            raise KeyError(f"unknown principal {principal_id}") from exc
+
+    def resource(self, resource_id: str) -> Resource:
+        try:
+            return self.resources[resource_id]
+        except KeyError as exc:
+            raise KeyError(f"unknown resource {resource_id}") from exc

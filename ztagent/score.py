@@ -1,0 +1,148 @@
+"""Ordinal blast-radius score.
+
+Higher means an automated attacker or a compromised agent can do more with the
+path, sooner. The number orders packets. It is not a probability and it is not
+a maturity percentage.
+
+Kind points are higher for principals automation can drive directly: an agent,
+then a service principal with a replayable credential, then a guest. A person
+with a standing role still scores through sensitivity and privilege.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ztagent.models import Grant, Principal, PrincipalKind, Resource, Sensitivity
+from ztagent.policy import (
+    DRIFT_DAYS,
+    LIVE_USE_DAYS,
+    SECRET_MAX_DAYS,
+    is_broad,
+    is_cold,
+    is_privileged,
+)
+
+SENSITIVITY_POINTS = {
+    Sensitivity.LOW: 5,
+    Sensitivity.MODERATE: 10,
+    Sensitivity.HIGH: 25,
+    Sensitivity.CRITICAL: 40,
+}
+
+KIND_POINTS = {
+    PrincipalKind.AI_AGENT: 22,
+    PrincipalKind.SERVICE_PRINCIPAL: 20,
+    PrincipalKind.GUEST: 16,
+    PrincipalKind.WORKLOAD: 12,
+    PrincipalKind.DEVICE: 10,
+    PrincipalKind.HUMAN: 8,
+}
+
+BROAD_OR_PRIVILEGED_POINTS = 25
+STANDING_POINTS = 12
+DELEGATION_POINTS = 10
+UNATTESTED_POINTS = 8
+WEAK_AUTH_POINTS = 6
+UNOWNED_POINTS = 10
+STALE_SECRET_POINTS = 8
+DRIFT_POINTS = 14
+LIVE_USE_POINTS = 10
+COLD_POINTS = -10
+EXPIRED_EXCEPTION_POINTS = 18
+
+# Added on top of the path so two packets about the same grant still separate.
+RULE_POINTS = {
+    "agent_as_human": 12,
+    "fresh_broad_agent_tool": 12,
+    "broad_data_consent": 6,
+    "standing_privileged_role": 8,
+    "expired_exception": 6,
+    "stale_secret": 4,
+    "unowned_principal": 4,
+    "unattested_sensitive_access": 6,
+}
+
+# Device health is a human, guest, device, and workload control.
+# Agents are scored by kind and by the agent rules. Service principals are
+# scored by their credential.
+ATTESTATION_KINDS = frozenset(
+    {
+        PrincipalKind.HUMAN,
+        PrincipalKind.GUEST,
+        PrincipalKind.DEVICE,
+        PrincipalKind.WORKLOAD,
+    }
+)
+
+NHI_KINDS = frozenset(
+    {
+        PrincipalKind.SERVICE_PRINCIPAL,
+        PrincipalKind.WORKLOAD,
+        PrincipalKind.AI_AGENT,
+    }
+)
+
+
+@dataclass(frozen=True)
+class Score:
+    total: int
+    factors: tuple[tuple[str, int], ...]
+
+
+def score_path(
+    principal: Principal,
+    grant: Grant | None,
+    resource: Resource | None,
+    rule_id: str,
+) -> Score:
+    factors: list[tuple[str, int]] = []
+
+    def add(name: str, points: int) -> None:
+        if points:
+            factors.append((name, points))
+
+    if resource is not None:
+        add(f"sensitivity:{resource.sensitivity.value}", SENSITIVITY_POINTS[resource.sensitivity])
+
+    if grant is not None and (is_broad(grant.permission) or is_privileged(grant.permission)):
+        add("broad_or_privileged", BROAD_OR_PRIVILEGED_POINTS)
+
+    add(f"kind:{principal.kind.value}", KIND_POINTS[principal.kind])
+
+    if grant is not None and grant.standing:
+        add("standing", STANDING_POINTS)
+
+    if principal.uses_human_delegation:
+        add("delegation", DELEGATION_POINTS)
+
+    if principal.kind in ATTESTATION_KINDS and not principal.attested:
+        add("unattested", UNATTESTED_POINTS)
+
+    if principal.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST} and not principal.strong_auth:
+        add("weak_auth", WEAK_AUTH_POINTS)
+
+    if principal.kind in NHI_KINDS and principal.owner_id is None:
+        add("unowned", UNOWNED_POINTS)
+
+    if principal.secret_age_days is not None and principal.secret_age_days > SECRET_MAX_DAYS:
+        add("stale_secret", STALE_SECRET_POINTS)
+
+    created = grant.created_days_ago if grant is not None else principal.created_days_ago
+    last_used = grant.last_used_days if grant is not None else principal.last_used_days
+    sensitive = resource is not None and resource.sensitivity in {Sensitivity.HIGH, Sensitivity.CRITICAL}
+    capable = grant is not None and (is_broad(grant.permission) or is_privileged(grant.permission))
+    if created <= DRIFT_DAYS and (sensitive or capable):
+        add("drift", DRIFT_POINTS)
+
+    if last_used is not None and last_used <= LIVE_USE_DAYS:
+        add("live_use", LIVE_USE_POINTS)
+
+    if is_cold(last_used, created):
+        add("cold", COLD_POINTS)
+
+    if grant is not None and grant.exception is not None and grant.exception.expired:
+        add("expired_exception", EXPIRED_EXCEPTION_POINTS)
+
+    add(f"rule:{rule_id}", RULE_POINTS.get(rule_id, 0))
+    return Score(sum(points for _, points in factors), tuple(factors))

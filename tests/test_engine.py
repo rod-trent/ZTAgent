@@ -1,0 +1,400 @@
+"""Charter and ranking tests for the read-only path engine."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ztagent.cli import main
+from ztagent.demo import contoso
+from ztagent.engine import assess
+from ztagent.models import (
+    AccessException,
+    Disposition,
+    Grant,
+    Mechanism,
+    Principal,
+    PrincipalKind,
+    Resource,
+    ResourceKind,
+    Sensitivity,
+    TrustGraph,
+)
+from ztagent.policy import is_broad, is_cold, is_privileged
+
+DEMO_ORDER = [
+    "agent_as_human:g-copilot-finance",
+    "agent_as_human:g-copilot-mail",
+    "fresh_broad_agent_tool:g-mcp-sites",
+    "broad_data_consent:g-legacy-dir",
+    "stale_secret:p-legacy",
+    "unowned_principal:p-legacy",
+    "broad_data_consent:g-webhook-mail",
+    "stale_secret:p-webhook",
+    "unowned_principal:p-webhook",
+    "expired_exception:g-vendor-payroll",
+    "standing_privileged_role:g-chris-ga",
+    "unattested_sensitive_access:g-guest-payroll",
+    "unowned_principal:p-pilot",
+]
+
+DEMO_DISPOSITIONS = {
+    "agent_as_human:g-copilot-finance": "approve",
+    "agent_as_human:g-copilot-mail": "approve",
+    "fresh_broad_agent_tool:g-mcp-sites": "approve",
+    "broad_data_consent:g-legacy-dir": "approve",
+    "stale_secret:p-legacy": "approve",
+    "unowned_principal:p-legacy": "approve",
+    "broad_data_consent:g-webhook-mail": "auto",
+    "stale_secret:p-webhook": "auto",
+    "unowned_principal:p-webhook": "approve",
+    "expired_exception:g-vendor-payroll": "auto",
+    "standing_privileged_role:g-chris-ga": "auto",
+    "unattested_sensitive_access:g-guest-payroll": "approve",
+    "unowned_principal:p-pilot": "watch",
+}
+
+
+def _graph(principal: Principal, resource: Resource, grant: Grant) -> TrustGraph:
+    graph = TrustGraph("unit")
+    graph.add_principal(principal)
+    graph.add_resource(resource)
+    graph.add_grant(grant)
+    return graph
+
+
+def _human(principal_id: str = "p1", **kwargs: object) -> Principal:
+    values = dict(
+        id=principal_id,
+        name="Pat Example",
+        kind=PrincipalKind.HUMAN,
+        strong_auth=True,
+        attested=True,
+        created_days_ago=10,
+        last_used_days=1,
+    )
+    values.update(kwargs)
+    return Principal(**values)  # type: ignore[arg-type]
+
+
+def _data(sensitivity: Sensitivity = Sensitivity.HIGH, kind: ResourceKind = ResourceKind.DATA) -> Resource:
+    return Resource("r1", "Sensitive store", kind, sensitivity, "p-owner")
+
+
+def _grant(**kwargs: object) -> Grant:
+    values = dict(
+        id="g1",
+        principal_id="p1",
+        resource_id="r1",
+        permission="Files.Read.Selected",
+        mechanism=Mechanism.GROUP,
+        standing=False,
+        created_days_ago=10,
+        last_used_days=1,
+    )
+    values.update(kwargs)
+    return Grant(**values)  # type: ignore[arg-type]
+
+
+class PolicyTests(unittest.TestCase):
+    def test_broad_and_privileged_are_distinct(self) -> None:
+        self.assertTrue(is_broad("Files.ReadWrite.All"))
+        self.assertTrue(is_broad("Custom.Read.All"))
+        self.assertFalse(is_broad("Files.Read.Selected"))
+        self.assertFalse(is_broad("Global Administrator"))
+        self.assertTrue(is_privileged("Global Administrator"))
+
+    def test_cold_requires_age_and_disuse(self) -> None:
+        self.assertFalse(is_cold(None, 89))
+        self.assertFalse(is_cold(1, 400))
+        self.assertTrue(is_cold(None, 90))
+        self.assertTrue(is_cold(90, 90))
+        self.assertFalse(is_cold(89, 90))
+
+
+class CharterTests(unittest.TestCase):
+    def test_demo_dispositions_and_order(self) -> None:
+        result = assess(contoso())
+        self.assertEqual([packet.id for packet in result.packets], DEMO_ORDER)
+        self.assertEqual(
+            {packet.id: packet.disposition.value for packet in result.packets},
+            DEMO_DISPOSITIONS,
+        )
+        scores = [packet.score for packet in result.packets]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_demo_is_deterministic(self) -> None:
+        first = [packet.id for packet in assess(contoso()).packets]
+        second = [packet.id for packet in assess(contoso()).packets]
+        self.assertEqual(first, second)
+
+    def test_clear_paths_are_the_healthy_grants(self) -> None:
+        result = assess(contoso())
+        self.assertEqual(
+            [path.grant_id for path in result.clear_paths],
+            ["g-ada-ga", "g-ada-wiki", "g-etl-ledger"],
+        )
+        ada_ga = next(path for path in result.clear_paths if path.grant_id == "g-ada-ga")
+        self.assertFalse(ada_ga.standing)
+        self.assertEqual(ada_ga.permission, "Global Administrator")
+
+    def test_finance_packet_is_the_delegated_agent(self) -> None:
+        packet = assess(contoso()).packets[0]
+        self.assertEqual(packet.id, "agent_as_human:g-copilot-finance")
+        self.assertTrue(packet.ai_reachable)
+        self.assertIn("workload identity", packet.action)
+        self.assertIn("Re-enable delegated grant g-copilot-finance", packet.rollback)
+        names = [name for name, _points in packet.factors]
+        self.assertIn("sensitivity:critical", names)
+        self.assertIn("delegation", names)
+        self.assertFalse(packet.executed)
+
+    def test_live_secret_is_not_auto_disabled(self) -> None:
+        packets = {packet.id: packet for packet in assess(contoso()).packets}
+        self.assertEqual(packets["stale_secret:p-legacy"].disposition, Disposition.APPROVE)
+        self.assertIn("Rotate", packets["stale_secret:p-legacy"].action)
+        self.assertEqual(packets["stale_secret:p-webhook"].disposition, Disposition.AUTO)
+        self.assertIn("Disable the credential", packets["stale_secret:p-webhook"].action)
+
+    def test_new_broad_consent_stays_on_approve(self) -> None:
+        graph = _graph(
+            _human(kind=PrincipalKind.SERVICE_PRINCIPAL, owner_id="p-ada", created_days_ago=3),
+            _data(),
+            _grant(
+                permission="Files.ReadWrite.All",
+                mechanism=Mechanism.OAUTH_CONSENT,
+                standing=True,
+                created_days_ago=3,
+                last_used_days=None,
+            ),
+        )
+        packets = {packet.rule_id: packet for packet in assess(graph).packets}
+        self.assertEqual(packets["broad_data_consent"].disposition, Disposition.APPROVE)
+        self.assertNotIn("stale_secret", packets)
+
+    def test_cold_window_boundary_for_broad_consent(self) -> None:
+        def disposition(created: int, last_used: int | None) -> Disposition:
+            graph = _graph(
+                _human(kind=PrincipalKind.HUMAN, created_days_ago=created, last_used_days=last_used),
+                _data(Sensitivity.CRITICAL),
+                _grant(
+                    permission="Directory.ReadWrite.All",
+                    mechanism=Mechanism.OAUTH_CONSENT,
+                    standing=True,
+                    created_days_ago=created,
+                    last_used_days=last_used,
+                ),
+            )
+            packet = next(item for item in assess(graph).packets if item.rule_id == "broad_data_consent")
+            return packet.disposition
+
+        self.assertEqual(disposition(90, 90), Disposition.AUTO)
+        self.assertEqual(disposition(90, 89), Disposition.APPROVE)
+        self.assertEqual(disposition(89, None), Disposition.APPROVE)
+
+    def test_drift_window_suppresses_duplicate_broad_rule(self) -> None:
+        def rules(created: int) -> set[str]:
+            graph = _graph(
+                _human(
+                    kind=PrincipalKind.AI_AGENT,
+                    owner_id="p-ada",
+                    attested=True,
+                    strong_auth=True,
+                    created_days_ago=created,
+                ),
+                _data(),
+                _grant(
+                    permission="Sites.ReadWrite.All",
+                    mechanism=Mechanism.AGENT_TOOL,
+                    standing=True,
+                    created_days_ago=created,
+                    last_used_days=0,
+                ),
+            )
+            return {packet.rule_id for packet in assess(graph).packets}
+
+        self.assertEqual(rules(7), {"fresh_broad_agent_tool"})
+        self.assertEqual(rules(8), {"broad_data_consent"})
+
+    def test_agent_delegation_suppresses_broad_consent_on_the_same_grant(self) -> None:
+        graph = _graph(
+            _human(
+                kind=PrincipalKind.AI_AGENT,
+                owner_id="p-ada",
+                uses_human_delegation=True,
+                created_days_ago=1,
+            ),
+            _data(Sensitivity.CRITICAL),
+            _grant(
+                permission="Files.ReadWrite.All",
+                mechanism=Mechanism.DELEGATED_USER,
+                standing=True,
+                created_days_ago=1,
+                last_used_days=0,
+            ),
+        )
+        rules = {packet.rule_id for packet in assess(graph).packets}
+        self.assertIn("agent_as_human", rules)
+        self.assertNotIn("broad_data_consent", rules)
+
+    def test_just_in_time_admin_is_clear(self) -> None:
+        graph = _graph(
+            _human(),
+            _data(Sensitivity.CRITICAL, ResourceKind.DIRECTORY_ROLE),
+            _grant(
+                permission="Global Administrator",
+                mechanism=Mechanism.DIRECTORY_ROLE,
+                standing=False,
+                created_days_ago=30,
+                last_used_days=1,
+            ),
+        )
+        result = assess(graph)
+        self.assertEqual(result.packets, ())
+        self.assertEqual([path.grant_id for path in result.clear_paths], ["g1"])
+
+    def test_live_standing_admin_is_approve(self) -> None:
+        graph = _graph(
+            _human(last_used_days=1, created_days_ago=200),
+            _data(Sensitivity.CRITICAL, ResourceKind.DIRECTORY_ROLE),
+            _grant(
+                permission="Global Administrator",
+                mechanism=Mechanism.DIRECTORY_ROLE,
+                standing=True,
+                created_days_ago=200,
+                last_used_days=1,
+            ),
+        )
+        packet = assess(graph).packets[0]
+        self.assertEqual(packet.rule_id, "standing_privileged_role")
+        self.assertEqual(packet.disposition, Disposition.APPROVE)
+        self.assertIn("just-in-time", packet.action)
+
+    def test_young_ownerless_sensitive_principal_is_watch(self) -> None:
+        graph = _graph(
+            _human(
+                kind=PrincipalKind.SERVICE_PRINCIPAL,
+                owner_id=None,
+                strong_auth=False,
+                attested=False,
+                created_days_ago=3,
+                last_used_days=0,
+            ),
+            _data(),
+            _grant(
+                permission="Mail.Read",
+                mechanism=Mechanism.OAUTH_CONSENT,
+                standing=True,
+                created_days_ago=3,
+                last_used_days=0,
+            ),
+        )
+        packets = {packet.rule_id: packet for packet in assess(graph).packets}
+        self.assertEqual(packets["unowned_principal"].disposition, Disposition.WATCH)
+        self.assertEqual(packets["broad_data_consent"].disposition, Disposition.APPROVE)
+
+    def test_expired_flag_is_the_control_not_the_date_string(self) -> None:
+        quiet = _graph(
+            _human(),
+            _data(Sensitivity.LOW),
+            _grant(
+                exception=AccessException("old text", "p-ada", "2000-01-01", expired=False),
+            ),
+        )
+        self.assertEqual(assess(quiet).packets, ())
+
+        expired = _graph(
+            _human(),
+            _data(Sensitivity.LOW),
+            _grant(
+                exception=AccessException("old text", "p-ada", "2000-01-01", expired=True),
+            ),
+        )
+        packet = assess(expired).packets[0]
+        self.assertEqual(packet.rule_id, "expired_exception")
+        self.assertEqual(packet.disposition, Disposition.AUTO)
+        self.assertEqual(packet.evidence["auto_because"], "expired_exception")
+
+    def test_unattested_person_on_a_group_grant_is_not_ai_reachable(self) -> None:
+        graph = _graph(
+            _human(attested=False, kind=PrincipalKind.HUMAN),
+            _data(),
+            _grant(permission="User.Read", mechanism=Mechanism.GROUP, standing=True),
+        )
+        packet = assess(graph).packets[0]
+        self.assertEqual(packet.rule_id, "unattested_sensitive_access")
+        self.assertFalse(packet.ai_reachable)
+
+    def test_unattested_device_is_approve(self) -> None:
+        graph = _graph(
+            _human(kind=PrincipalKind.DEVICE, attested=False, strong_auth=False, name="Plant kiosk"),
+            _data(),
+            _grant(permission="User.Read", mechanism=Mechanism.GROUP, standing=True),
+        )
+        packet = assess(graph).packets[0]
+        self.assertEqual(packet.disposition, Disposition.APPROVE)
+        self.assertIn("attestation", packet.action)
+
+    def test_duplicate_ids_are_rejected(self) -> None:
+        graph = TrustGraph("unit")
+        graph.add_principal(_human())
+        with self.assertRaises(ValueError):
+            graph.add_principal(_human())
+        graph.add_resource(_data())
+        graph.add_grant(_grant())
+        with self.assertRaises(ValueError):
+            graph.add_grant(_grant())
+
+    def test_unknown_principal_is_rejected(self) -> None:
+        graph = TrustGraph("unit")
+        graph.add_resource(_data())
+        with self.assertRaises(KeyError):
+            graph.add_grant(_grant())
+
+
+class ReportTests(unittest.TestCase):
+    def test_cli_human_report_states_that_nothing_changed(self) -> None:
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = main(["assess"])
+        text = buffer.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing was changed.", text)
+        self.assertIn("agent_as_human:g-copilot-finance", text)
+        self.assertIn("g-ada-ga", text)
+        self.assertIn("Auto recommendations (not applied)", text)
+
+    def test_cli_json_is_read_only(self) -> None:
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = main(["assess", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload["mode"], "read-only")
+        self.assertEqual(payload["estate"], "Contoso demo")
+        self.assertEqual(payload["charter"]["cold_days"], 90)
+        self.assertTrue(all(packet["executed"] is False for packet in payload["packets"]))
+        self.assertGreater(payload["packets"][0]["score"], payload["packets"][3]["score"])
+        self.assertIn("rollback", payload["packets"][0])
+
+    def test_graph_command_lists_the_demo(self) -> None:
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = main(["graph"])
+        text = buffer.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("Contoso Research Copilot", text)
+        self.assertIn("Finance close workbook", text)
+        self.assertIn("just-in-time", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

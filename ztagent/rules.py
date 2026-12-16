@@ -1,0 +1,512 @@
+"""Gap rules for AI and non-human access.
+
+Each rule returns a recommendation. Disposition comes from the charter in
+policy.py: expired and cold paths are auto, live paths are approve, missing
+owners inside the grace window are watch.
+"""
+
+from __future__ import annotations
+
+from ztagent.models import (
+    Disposition,
+    Grant,
+    Mechanism,
+    Principal,
+    PrincipalKind,
+    Resource,
+    ResourceKind,
+    RuleHit,
+    Sensitivity,
+    TrustGraph,
+)
+from ztagent.policy import (
+    COLD_DAYS,
+    OWNER_GRACE_DAYS,
+    SECRET_MAX_DAYS,
+    DRIFT_DAYS,
+    is_broad,
+    is_cold,
+    is_privileged,
+)
+
+SENSITIVE = frozenset({Sensitivity.HIGH, Sensitivity.CRITICAL})
+NHI_KINDS = frozenset(
+    {
+        PrincipalKind.SERVICE_PRINCIPAL,
+        PrincipalKind.WORKLOAD,
+        PrincipalKind.AI_AGENT,
+    }
+)
+ATTESTATION_KINDS = frozenset(
+    {
+        PrincipalKind.HUMAN,
+        PrincipalKind.GUEST,
+        PrincipalKind.DEVICE,
+        PrincipalKind.WORKLOAD,
+    }
+)
+BROAD_MECHANISMS = frozenset(
+    {
+        Mechanism.OAUTH_CONSENT,
+        Mechanism.AGENT_TOOL,
+        Mechanism.SHARE,
+        Mechanism.DELEGATED_USER,
+    }
+)
+CREDENTIAL_KINDS = frozenset(
+    {
+        PrincipalKind.SERVICE_PRINCIPAL,
+        PrincipalKind.WORKLOAD,
+        PrincipalKind.AI_AGENT,
+    }
+)
+
+
+def evaluate(graph: TrustGraph) -> list[RuleHit]:
+    hits: list[RuleHit] = []
+    for grant in graph.grants.values():
+        principal = graph.principal(grant.principal_id)
+        resource = graph.resource(grant.resource_id)
+        delegation = _agent_as_human(principal, grant, resource)
+        fresh = _fresh_broad_agent_tool(principal, grant, resource)
+        if delegation is not None:
+            hits.append(delegation)
+        if fresh is not None:
+            hits.append(fresh)
+        # Delegation and a brand-new broad tool already name the grant.
+        # The broader consent rule covers the same edge once those two do not.
+        if delegation is None and fresh is None:
+            broad = _broad_data_consent(principal, grant, resource)
+            if broad is not None:
+                hits.append(broad)
+        standing = _standing_privileged_role(principal, grant, resource)
+        if standing is not None:
+            hits.append(standing)
+        expired = _expired_exception(principal, grant, resource)
+        if expired is not None:
+            hits.append(expired)
+        unattested = _unattested_sensitive_access(principal, grant, resource)
+        if unattested is not None:
+            hits.append(unattested)
+
+    for principal in graph.principals.values():
+        stale = _stale_secret(graph, principal)
+        if stale is not None:
+            hits.append(stale)
+        unowned = _unowned_principal(graph, principal)
+        if unowned is not None:
+            hits.append(unowned)
+    return hits
+
+
+def hottest_grant(graph: TrustGraph, principal: Principal) -> Grant | None:
+    grants = [grant for grant in graph.grants.values() if grant.principal_id == principal.id]
+    if not grants:
+        return None
+
+    def sort_key(grant: Grant) -> tuple[int, int, str]:
+        resource = graph.resource(grant.resource_id)
+        capable = 1 if is_broad(grant.permission) or is_privileged(grant.permission) else 0
+        return (resource.sensitivity.weight, capable, grant.id)
+
+    return max(grants, key=sort_key)
+
+
+def reaches_sensitive(graph: TrustGraph, principal: Principal) -> bool:
+    for grant in graph.grants.values():
+        if grant.principal_id != principal.id:
+            continue
+        resource = graph.resource(grant.resource_id)
+        if resource.sensitivity in SENSITIVE:
+            return True
+        if is_broad(grant.permission) or is_privileged(grant.permission):
+            return True
+    return False
+
+
+def _hit(
+    *,
+    rule_id: str,
+    scope: str,
+    disposition: Disposition,
+    title: str,
+    summary: str,
+    action: str,
+    impact: str,
+    rollback: str,
+    principal: Principal,
+    grant: Grant | None = None,
+    resource: Resource | None = None,
+    evidence: dict[str, str] | None = None,
+) -> RuleHit:
+    return RuleHit(
+        rule_id=rule_id,
+        scope=scope,
+        disposition=disposition,
+        title=title,
+        summary=summary,
+        action=action,
+        impact=impact,
+        rollback=rollback,
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence=evidence or {},
+    )
+
+
+def _use_phrase(days: int | None) -> str:
+    if days is None:
+        return "no recorded use"
+    if days == 0:
+        return "used today"
+    if days == 1:
+        return "last used 1 day ago"
+    return f"last used {days} days ago"
+
+
+def _opened_phrase(days: int) -> str:
+    if days == 0:
+        return "today"
+    if days == 1:
+        return "1 day ago"
+    return f"{days} days ago"
+
+
+def _grant_impact(principal: Principal, grant: Grant, resource: Resource) -> str:
+    return (
+        f"{principal.name} -> {resource.name} ({resource.sensitivity.value}) "
+        f"via {grant.permission}"
+    )
+
+
+def _principal_impact(graph: TrustGraph, principal: Principal) -> str:
+    grants = sorted(
+        (grant for grant in graph.grants.values() if grant.principal_id == principal.id),
+        key=lambda grant: grant.id,
+    )
+    if not grants:
+        return f"{principal.name} has no grants"
+    parts = []
+    for grant in grants:
+        resource = graph.resource(grant.resource_id)
+        parts.append(f"{grant.permission} on {resource.name}")
+    return f"{principal.name}: " + "; ".join(parts)
+
+
+def _agent_as_human(principal: Principal, grant: Grant, resource: Resource) -> RuleHit | None:
+    if principal.kind != PrincipalKind.AI_AGENT:
+        return None
+    delegated = principal.uses_human_delegation or grant.mechanism == Mechanism.DELEGATED_USER
+    if not delegated:
+        return None
+    return _hit(
+        rule_id="agent_as_human",
+        scope="grant",
+        disposition=Disposition.APPROVE,
+        title="Agent is using a person's delegated access",
+        summary=(
+            f"{principal.name} holds {grant.permission} on {resource.name} through a "
+            f"person's delegated session. A prompt injection or a stolen refresh token "
+            f"can use that grant with the person's power."
+        ),
+        action=(
+            f"Issue a workload identity for {principal.name}. Remove delegated grant "
+            f"{grant.id} ({grant.permission} on {resource.name}) and replace it with a "
+            f"tool permission scoped to that identity."
+        ),
+        impact=_grant_impact(principal, grant, resource),
+        rollback=(
+            f"Re-enable delegated grant {grant.id} ({grant.permission} on {resource.name}). "
+            f"Disable the workload identity that replaced it."
+        ),
+        principal=principal,
+        grant=grant,
+        resource=resource,
+    )
+
+
+def _fresh_broad_agent_tool(
+    principal: Principal, grant: Grant, resource: Resource
+) -> RuleHit | None:
+    if principal.kind != PrincipalKind.AI_AGENT:
+        return None
+    if grant.mechanism != Mechanism.AGENT_TOOL:
+        return None
+    if not is_broad(grant.permission):
+        return None
+    if grant.created_days_ago > DRIFT_DAYS:
+        return None
+    return _hit(
+        rule_id="fresh_broad_agent_tool",
+        scope="grant",
+        disposition=Disposition.APPROVE,
+        title="Broad agent tool opened this week",
+        summary=(
+            f"{principal.name} received {grant.permission} on {resource.name} "
+            f"{_opened_phrase(grant.created_days_ago)}. The identity is separate from a "
+            f"person, and the tool scope is broad."
+        ),
+        action=(
+            f"Confirm the scope of grant {grant.id} with the owner of {principal.name}. "
+            f"Replace {grant.permission} on {resource.name} with the smallest tool "
+            f"permission that still does the job."
+        ),
+        impact=_grant_impact(principal, grant, resource),
+        rollback=(
+            f"Re-enable grant {grant.id} at {grant.permission} on {resource.name}."
+        ),
+        principal=principal,
+        grant=grant,
+        resource=resource,
+    )
+
+
+def _broad_data_consent(
+    principal: Principal, grant: Grant, resource: Resource
+) -> RuleHit | None:
+    if not is_broad(grant.permission):
+        return None
+    if resource.sensitivity not in SENSITIVE:
+        return None
+    if grant.mechanism not in BROAD_MECHANISMS:
+        return None
+    cold = is_cold(grant.last_used_days, grant.created_days_ago)
+    if cold:
+        disposition = Disposition.AUTO
+        action = (
+            f"Disable unused grant {grant.id} ({grant.permission} on {resource.name}) "
+            f"for {principal.name}."
+        )
+        evidence = {"auto_because": "cold", "cold_days": str(COLD_DAYS)}
+    else:
+        disposition = Disposition.APPROVE
+        action = (
+            f"Narrow grant {grant.id} on {resource.name} from {grant.permission} to the "
+            f"specific objects {principal.name} needs."
+        )
+        evidence = {}
+    return _hit(
+        rule_id="broad_data_consent",
+        scope="grant",
+        disposition=disposition,
+        title="Broad consent on sensitive data",
+        summary=(
+            f"{principal.name} holds {grant.permission} on {resource.name} "
+            f"({resource.sensitivity.value}), {_use_phrase(grant.last_used_days)}."
+        ),
+        action=action,
+        impact=_grant_impact(principal, grant, resource),
+        rollback=(
+            f"Restore grant {grant.id} to {grant.permission} on {resource.name} for "
+            f"{principal.name}."
+        ),
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence=evidence,
+    )
+
+
+def _standing_privileged_role(
+    principal: Principal, grant: Grant, resource: Resource
+) -> RuleHit | None:
+    if resource.kind != ResourceKind.DIRECTORY_ROLE:
+        return None
+    if not is_privileged(grant.permission):
+        return None
+    if not grant.standing:
+        return None
+    cold = is_cold(grant.last_used_days, grant.created_days_ago)
+    if cold:
+        disposition = Disposition.AUTO
+        action = (
+            f"Remove the unused standing {grant.permission} assignment {grant.id} "
+            f"from {principal.name}."
+        )
+        evidence = {"auto_because": "cold", "cold_days": str(COLD_DAYS)}
+    else:
+        disposition = Disposition.APPROVE
+        action = (
+            f"Convert {principal.name}'s standing {grant.permission} assignment "
+            f"{grant.id} to just-in-time eligible access."
+        )
+        evidence = {}
+    return _hit(
+        rule_id="standing_privileged_role",
+        scope="grant",
+        disposition=disposition,
+        title="Standing privileged role",
+        summary=(
+            f"{principal.name} has standing {grant.permission}, "
+            f"{_use_phrase(grant.last_used_days)}."
+        ),
+        action=action,
+        impact=_grant_impact(principal, grant, resource),
+        rollback=(
+            f"Restore standing assignment {grant.id} ({grant.permission}) on {principal.name}."
+        ),
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence=evidence,
+    )
+
+
+def _expired_exception(principal: Principal, grant: Grant, resource: Resource) -> RuleHit | None:
+    exception = grant.exception
+    if exception is None or not exception.expired:
+        return None
+    return _hit(
+        rule_id="expired_exception",
+        scope="grant",
+        disposition=Disposition.AUTO,
+        title="Expired exception still grants access",
+        summary=(
+            f"{principal.name} still has {grant.permission} on {resource.name} under "
+            f"exception \"{exception.reason}\", which ended {exception.expires_on}."
+        ),
+        action=(
+            f"Remove expired exception \"{exception.reason}\" and grant {grant.id} "
+            f"({grant.permission} on {resource.name}) for {principal.name}. "
+            f"The exception ended {exception.expires_on}."
+        ),
+        impact=_grant_impact(principal, grant, resource),
+        rollback=(
+            f"Restore grant {grant.id} and the exception \"{exception.reason}\" owned by "
+            f"{exception.owner_id}. Set a new expiry if the access is still required."
+        ),
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence={"auto_because": "expired_exception"},
+    )
+
+
+def _unattested_sensitive_access(
+    principal: Principal, grant: Grant, resource: Resource
+) -> RuleHit | None:
+    if principal.kind not in ATTESTATION_KINDS:
+        return None
+    if principal.attested:
+        return None
+    if resource.sensitivity not in SENSITIVE:
+        return None
+    return _hit(
+        rule_id="unattested_sensitive_access",
+        scope="grant",
+        disposition=Disposition.APPROVE,
+        title="Sensitive access without attestation",
+        summary=(
+            f"{principal.name} ({principal.kind.value}) can reach {resource.name} "
+            f"({resource.sensitivity.value}) without attestation."
+        ),
+        action=(
+            f"Require attestation for {principal.name} before honoring grant {grant.id} "
+            f"on {resource.name}, or remove the grant."
+        ),
+        impact=_grant_impact(principal, grant, resource),
+        rollback=(
+            f"Restore grant {grant.id} ({grant.permission} on {resource.name}) for "
+            f"{principal.name}."
+        ),
+        principal=principal,
+        grant=grant,
+        resource=resource,
+    )
+
+
+def _stale_secret(graph: TrustGraph, principal: Principal) -> RuleHit | None:
+    if principal.kind not in CREDENTIAL_KINDS:
+        return None
+    age = principal.secret_age_days
+    if age is None or age <= SECRET_MAX_DAYS:
+        return None
+    cold = is_cold(principal.last_used_days, principal.created_days_ago)
+    grant = hottest_grant(graph, principal)
+    resource = graph.resource(grant.resource_id) if grant is not None else None
+    if cold:
+        disposition = Disposition.AUTO
+        action = (
+            f"Disable the credential on {principal.name}. It is {age} days old and "
+            f"unused in the {COLD_DAYS}-day window."
+        )
+        evidence = {"auto_because": "cold", "cold_days": str(COLD_DAYS)}
+        rollback = f"Re-enable the prior credential for {principal.name}."
+    else:
+        disposition = Disposition.APPROVE
+        action = (
+            f"Rotate the credential on {principal.name}. It is {age} days old and still in use."
+        )
+        evidence = {}
+        rollback = (
+            f"Restore the prior credential for {principal.name} and revoke the replacement "
+            f"if one was issued."
+        )
+    return _hit(
+        rule_id="stale_secret",
+        scope="principal",
+        disposition=disposition,
+        title="Credential is past the rotation window",
+        summary=(
+            f"{principal.name} authenticates with a credential that is {age} days old, "
+            f"{_use_phrase(principal.last_used_days)}."
+        ),
+        action=action,
+        impact=_principal_impact(graph, principal),
+        rollback=rollback,
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence=evidence,
+    )
+
+
+def _unowned_principal(graph: TrustGraph, principal: Principal) -> RuleHit | None:
+    if principal.kind not in NHI_KINDS:
+        return None
+    if principal.owner_id is not None:
+        return None
+    created = principal.created_days_ago
+    sensitive = reaches_sensitive(graph, principal)
+    grant = hottest_grant(graph, principal)
+    resource = graph.resource(grant.resource_id) if grant is not None else None
+    if created < OWNER_GRACE_DAYS:
+        disposition = Disposition.WATCH
+        reach = "It can reach sensitive data." if sensitive else "It has no sensitive grant yet."
+        action = (
+            f"Assign an owner to {principal.name} before it is {OWNER_GRACE_DAYS} days old "
+            f"({created} days old now). {reach}"
+        )
+        evidence = {"watch_because": "inside_owner_grace"}
+    elif sensitive:
+        disposition = Disposition.APPROVE
+        action = (
+            f"Assign an accountable owner to {principal.name} or disable it. It is "
+            f"{created} days old and can reach sensitive data."
+        )
+        evidence = {}
+    else:
+        disposition = Disposition.WATCH
+        action = (
+            f"Assign an owner to {principal.name} or remove it if it is abandoned. It is "
+            f"{created} days old and has no sensitive grant."
+        )
+        evidence = {"watch_because": "no_sensitive_path"}
+    return _hit(
+        rule_id="unowned_principal",
+        scope="principal",
+        disposition=disposition,
+        title="Non-human principal has no owner",
+        summary=f"{principal.name} ({principal.kind.value}) has no accountable owner.",
+        action=action,
+        impact=_principal_impact(graph, principal),
+        rollback=(
+            f"Clear the owner on {principal.name} if that assignment was wrong, and "
+            f"re-enable the principal if it was disabled."
+        ),
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence=evidence,
+    )
