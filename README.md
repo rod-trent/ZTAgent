@@ -4,7 +4,7 @@ ZTAgent is five agents that share one trust graph and one audit log. Each agent 
 
 A person authorizes one request at a time. Authorizing an agent's whole task is an option (`--full`), and it covers that agent only. The audit log is the narrative a person reads and the source the agents read when they suggest the next task or cite an earlier decision.
 
-The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Thresholds live in `ztagent/policy.py`.
+The hosted simulation is at [ztagent.vercel.app](https://ztagent.vercel.app/). The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Thresholds live in `ztagent/policy.py`.
 
 ## Run
 
@@ -17,6 +17,8 @@ python -m ztagent demo
 That opens a local page for the Contoso simulation. The cartographer asks first. After a person allows the map, the assessor asks to rank. Each gap then belongs to the registrar or the enforcer. Authorize one task, or authorize that agent's full task. The audit log on the page is the same source the agents read. The browser keeps that log for the page.
 
 ## Host on Vercel
+
+The live demo is [https://ztagent.vercel.app/](https://ztagent.vercel.app/).
 
 `public/` is the page and `api/demo.py` is the function. Each request carries the audit log, and the function returns the updated log. A Vercel function does not keep a file between calls, so two visitors never share one simulation.
 
