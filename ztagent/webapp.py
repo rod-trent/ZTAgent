@@ -26,6 +26,7 @@ from ztagent.agents import (
 from ztagent.auditlog import load_events
 from ztagent.engine import assess
 from ztagent.demo import contoso
+from ztagent.estate import latest_graph
 
 WEB_ROOT = Path(__file__).resolve().parents[1] / "public"
 _MIME = {
@@ -122,7 +123,7 @@ def payload(events, state) -> dict:
                 "permission": path.permission,
                 "standing": path.standing,
             }
-            for path in assess(contoso()).clear_paths
+            for path in assess(latest_graph(events) or contoso()).clear_paths
         ]
     full = {
         agent: {"by": event.actor, "event_id": event.id}

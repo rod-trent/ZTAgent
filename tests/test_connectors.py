@@ -1,0 +1,93 @@
+"""Directory read, signal connectors, write-back, and agent identities."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ztagent.agents import authorize_task, sync_ledger
+from ztagent.connectors import read_estate
+from ztagent.estate import latest_graph
+from ztagent.identities import IDENTITIES, charter_violations
+from ztagent.writeback import WriteBackError, apply_authorized
+
+
+class ConnectorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.ledger = Path(self._temporary.name) / "audit.jsonl"
+
+    def tearDown(self) -> None:
+        self._temporary.cleanup()
+
+    def test_map_is_not_read_before_authorization(self) -> None:
+        events, _state = sync_ledger(self.ledger)
+        self.assertIsNone(latest_graph(events))
+        self.assertFalse(any(event.kind == "task_accepted" for event in events))
+
+    def test_authorized_map_writes_the_graph_and_the_alert(self) -> None:
+        authorize_task(self.ledger, "cartographer:map", full=False, by="Ada Lopez")
+        events, state = sync_ledger(self.ledger)
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertIn("p-wi-enforcer", graph.principals)
+        self.assertEqual(charter_violations(graph), [])
+        alert = next(event for event in state.events if event.kind == "alert_recorded")
+        self.assertIn("Legacy Sync", alert.message)
+        task = next(item for item in state.records.values() if item.rule_id == "token_theft")
+        self.assertEqual(task.agent, "enforcer")
+        self.assertIn(alert.id, task.sources)
+
+    def test_write_back_requires_authorization(self) -> None:
+        graph = read_estate().graph
+        with self.assertRaises(WriteBackError):
+            apply_authorized(
+                graph,
+                agent="enforcer",
+                rule_id="token_theft",
+                packet=None,
+                principal_id="p-legacy",
+                authorized=False,
+                source="contoso-fixture",
+            )
+
+    def test_authorized_gap_changes_the_mapped_estate(self) -> None:
+        authorize_task(self.ledger, "cartographer:map", full=False, by="Ada Lopez")
+        authorize_task(self.ledger, "assessor:rank", full=False, by="Ada Lopez")
+        authorize_task(
+            self.ledger,
+            "registrar:agent_as_human:g-copilot-finance",
+            full=False,
+            by="Ada Lopez",
+        )
+        events, _state = sync_ledger(self.ledger)
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertNotIn("g-copilot-finance", graph.grants)
+        self.assertIn("g-copilot-mail", graph.grants)
+        accepted = next(
+            event
+            for event in events
+            if event.kind == "task_accepted"
+            and event.request_id == "registrar:agent_as_human:g-copilot-finance"
+        )
+        self.assertTrue(accepted.data["applied"])
+        self.assertIn("ZTAgent Registrar", accepted.message)
+
+    def test_agent_identities_have_no_standing_admin(self) -> None:
+        graph = read_estate().graph
+        for identity in IDENTITIES.values():
+            grants = [grant for grant in graph.grants.values() if grant.principal_id == identity.principal_id]
+            self.assertTrue(grants)
+            self.assertTrue(all(not grant.standing for grant in grants))
+            self.assertEqual(graph.principal(identity.principal_id).sponsor_id, "p-ada")
+
+
+if __name__ == "__main__":
+    unittest.main()

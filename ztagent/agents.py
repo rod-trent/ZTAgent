@@ -18,9 +18,12 @@ from ztagent.auditlog import (
     next_event_id,
     related_decisions,
 )
+from ztagent.connectors import ConnectorError, read_estate
 from ztagent.demo import contoso
 from ztagent.engine import assess
+from ztagent.estate import graph_from_dict, graph_to_dict, latest_graph
 from ztagent.models import DecisionPacket, TrustGraph
+from ztagent.writeback import WriteBackError, apply_authorized
 
 CARTOGRAPHER = "cartographer"
 ASSESSOR = "assessor"
@@ -133,13 +136,14 @@ def sync_ledger(
 ) -> tuple[list[AuditEvent], LogState]:
     """Append every derived step that the current log and estate now justify."""
 
-    estate = graph if graph is not None else contoso()
     events = load_events(path)
+    estate = graph if graph is not None else (latest_graph(events) or contoso())
+    mapped = graph is None
     created: list[AuditEvent] = []
     current = events
     for _ in range(12):
         state = replay(current)
-        batch = _due(estate, state, clock, len(current))
+        batch = _due(estate, state, clock, len(current), read_directory=mapped)
         if not batch:
             break
         current = current + batch
@@ -378,7 +382,14 @@ def _authorize_full(
     )
 
 
-def _due(graph: TrustGraph, state: LogState, clock: Clock, existing: int) -> list[AuditEvent]:
+def _due(
+    graph: TrustGraph,
+    state: LogState,
+    clock: Clock,
+    existing: int,
+    *,
+    read_directory: bool = False,
+) -> list[AuditEvent]:
     specs = _missing_suggestions(graph, state)
     events: list[AuditEvent] = []
     cursor = existing
@@ -429,12 +440,24 @@ def _due(graph: TrustGraph, state: LogState, clock: Clock, existing: int) -> lis
             )
             cursor += 1
     accepted_state = replay(state.events + events)
+    estate = graph
     for record in _ordered_records(accepted_state):
         if record.id in accepted_state.granted and record.id not in accepted_state.accepted:
             if record.id in accepted_state.denied:
                 continue
-            events.append(_acceptance(cursor, clock, graph, accepted_state, record))
+            event = _acceptance(
+                cursor,
+                clock,
+                estate,
+                accepted_state,
+                record,
+                read_directory=read_directory,
+            )
+            events.append(event)
             cursor += 1
+            raw = (event.data or {}).get("graph")
+            if isinstance(raw, dict):
+                estate = graph_from_dict(raw)
     return events
 
 
@@ -444,6 +467,7 @@ def _missing_suggestions(graph: TrustGraph, state: LogState) -> list[dict[str, A
         specs.append(_map_suggestion(graph))
     if MAP_ID in state.accepted and RANK_ID not in state.records:
         specs.append(_rank_suggestion(state))
+    specs.extend(_alert_suggestions(state))
     rank_accept = _accept_event(state, RANK_ID)
     if rank_accept is not None and RANK_ID in state.accepted:
         packets = rank_accept.data.get("packets", []) if rank_accept.data else []
@@ -581,13 +605,31 @@ def _acceptance(
     graph: TrustGraph,
     state: LogState,
     record: TaskRecord,
+    *,
+    read_directory: bool = False,
 ) -> AuditEvent:
     data: dict[str, Any] = {"applied": False}
     if record.id == MAP_ID:
+        source = "provided"
+        alerts: list[dict[str, Any]] = []
+        if read_directory:
+            mapped = read_estate()
+            graph = mapped.graph
+            source = mapped.source
+            alerts = [
+                {
+                    "id": alert.id,
+                    "kind": alert.kind,
+                    "principal_id": alert.principal_id,
+                    "confirmed": alert.confirmed,
+                    "summary": alert.summary,
+                }
+                for alert in mapped.alerts
+            ]
         message = (
             f"Mapped {graph.name}: {len(graph.principals)} principals, "
             f"{len(graph.resources)} resources, {len(graph.grants)} paths, "
-            f"{_edge_count(graph)} ownership and sponsor edges."
+            f"{_edge_count(graph)} ownership and sponsor edges. Source: {source}."
         )
         data.update(
             {
@@ -596,6 +638,9 @@ def _acceptance(
                 "resources": len(graph.resources),
                 "paths": len(graph.grants),
                 "accountability_edges": _edge_count(graph),
+                "source": source,
+                "alerts": alerts,
+                "graph": graph_to_dict(graph),
             }
         )
     elif record.id == RANK_ID:
@@ -603,6 +648,35 @@ def _acceptance(
         top = packets[0]["title"] if packets else "no gaps"
         message = f"Ranked {len(packets)} gaps. The first is {top}."
         data["packets"] = packets
+        data["graph"] = graph_to_dict(graph)
+    elif record.rule_id:
+        packet = _stored_packet(state, record.packet_id)
+        source = _map_source(state)
+        principal_id = str((packet or {}).get("principal_id") or record.packet_id or "")
+        try:
+            updated, detail = apply_authorized(
+                graph,
+                agent=record.agent,
+                rule_id=record.rule_id,
+                packet=packet,
+                principal_id=principal_id,
+                authorized=record.id in state.granted,
+                source=source,
+            )
+        except (WriteBackError, ConnectorError) as exc:
+            raise AuthorizationError(str(exc)) from exc
+        message = f"Accepted {record.id}. {detail}"
+        data.update(
+            {
+                "applied": True,
+                "action": record.action,
+                "rollback": record.rollback,
+                "rule_id": record.rule_id,
+                "recommendation": record.recommendation,
+                "graph": graph_to_dict(updated),
+                "identity": record.agent,
+            }
+        )
     else:
         message = f"Accepted {record.id}. The tenant was not changed."
         data.update(
@@ -626,6 +700,87 @@ def _acceptance(
     )
 
 
+def _alert_suggestions(state: LogState) -> list[dict[str, Any]]:
+    mapped = _accept_event(state, MAP_ID)
+    if mapped is None or MAP_ID not in state.accepted:
+        return []
+    specs: list[dict[str, Any]] = []
+    recorded = {
+        event.request_id
+        for event in state.events
+        if event.kind == "alert_recorded"
+    }
+    for alert in (mapped.data or {}).get("alerts", []):
+        if not isinstance(alert, dict) or not alert.get("confirmed"):
+            continue
+        alert_request = f"alert:{alert['id']}"
+        if alert_request not in recorded:
+            specs.append(
+                {
+                    "agent": "enforcer",
+                    "kind": "alert_recorded",
+                    "message": str(alert.get("summary", "Confirmed alert.")),
+                    "actor": "connector",
+                    "request_id": alert_request,
+                    "sources": (mapped.id,),
+                    "data": alert,
+                }
+            )
+            continue
+        task_id = f"enforcer:token_theft:{alert['principal_id']}"
+        if task_id in state.records or alert.get("kind") != "token_theft":
+            continue
+        alert_event = next(
+            event
+            for event in state.events
+            if event.kind == "alert_recorded" and event.request_id == alert_request
+        )
+        specs.append(
+            {
+                "agent": "enforcer",
+                "kind": "task_suggested",
+                "message": f"Suggest containing {alert['principal_id']} after a confirmed token theft.",
+                "actor": "enforcer",
+                "request_id": task_id,
+                "sources": (alert_event.id,),
+                "data": {
+                    "task": AGENT_TASK["enforcer"],
+                    "summary": str(alert.get("summary", "")),
+                    "action": (
+                        f"Disable the credential on {alert['principal_id']} and remove its grants "
+                        f"until the token theft is reviewed."
+                    ),
+                    "rollback": f"Restore the prior credential and grants for {alert['principal_id']}.",
+                    "impact": str(alert.get("summary", "")),
+                    "depends_on": [MAP_ID],
+                    "ready_when": "accepted",
+                    "recommendation": "approve",
+                    "score": None,
+                    "packet_id": str(alert["principal_id"]),
+                    "rule_id": "token_theft",
+                },
+            }
+        )
+    return specs
+
+
+def _stored_packet(state: LogState, packet_id: str) -> dict[str, Any] | None:
+    for event in reversed(state.events):
+        if event.kind != "task_accepted" or event.request_id != RANK_ID:
+            continue
+        for packet in (event.data or {}).get("packets", []):
+            if isinstance(packet, dict) and packet.get("id") == packet_id:
+                return packet
+    return None
+
+
+def _map_source(state: LogState) -> str:
+    mapped = _accept_event(state, MAP_ID)
+    if mapped is None or not mapped.data:
+        return "provided"
+    return str(mapped.data.get("source", "provided"))
+
+
 def _packet_source(packet: DecisionPacket) -> dict[str, Any]:
     owner = owner_for(packet)
     return {
@@ -641,6 +796,10 @@ def _packet_source(packet: DecisionPacket) -> dict[str, Any]:
         "score": packet.score,
         "ai_reachable": packet.ai_reachable,
         "side_effects": _side_effect_source(packet),
+        "grant_id": packet.grant_id,
+        "principal_id": packet.principal_id,
+        "resource_id": packet.resource_id,
+        "evidence": packet.evidence,
     }
 
 
@@ -797,7 +956,7 @@ def render_queue(state: LogState, *, include_closed: bool = False) -> str:
         "Authorization queue",
         "Each agent asks for its own tasks. A person authorizes one request,",
         "or authorizes that agent's full task with --full.",
-        "Authorizing records the decision. It does not change a tenant.",
+        "Authorizing a gap applies that change to the mapped estate.",
         "",
     ]
     if not chosen:

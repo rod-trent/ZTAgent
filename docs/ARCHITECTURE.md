@@ -20,7 +20,7 @@ The audit log is the source they share. A person reads it as a narrative. An age
 | Enforcer | Change consents, standing privilege, credentials, exceptions, and attestation | The assessor recorded an access gap |
 | Evidence | Record the human decision for other agents to read | A task was authorized or denied |
 
-Authorizing a task records the decision and lets that agent write its result into the log. It does not change a tenant. The result is the source for the next agent. The registrar and the enforcer read the assessor's accepted ranking. They do not run a second scoring pass of their own.
+Authorizing a task records the decision. The cartographer then reads the directory and writes the map into the log. Authorizing a gap lets the owning agent apply that change and record `applied: true`. The result is the source for the next agent. The registrar and the enforcer read the assessor's accepted ranking. They do not run a second scoring pass of their own.
 
 A person authorizes one request by default. `--full` is the option to authorize that agent's whole task: every current request, and every later request that agent suggests. A full grant for the enforcer does not cover the registrar. A second full grant for the same agent is rejected and the rejection is logged.
 
@@ -94,17 +94,12 @@ python -m ztagent audit --json --agent assessor --after evt-0004
 
 `related_decisions` in `ztagent/auditlog.py` returns earlier grants and denials for a rule. A suggestion stores those event ids in `sources` when they already exist. The evidence agent cites the decision event for the record it asks to write.
 
-An accepted task sets `applied` to false. The log is the record of what a person allowed. Write-back to a directory is a later slice, and it will read this log rather than a second queue.
+The cartographer reads the directory only after the map is authorized. The default source is the Contoso fixture. Microsoft Graph is read when `ZT_GRAPH_TENANT`, `ZT_GRAPH_CLIENT_ID`, and `ZT_GRAPH_CLIENT_SECRET` are set. Attestation and sensitivity labels are applied to that map. A confirmed alert is written as its own event, and the enforcer suggests from that event.
+
+An accepted gap sets `applied` to true after the owning agent applies the authorized change. A full-task grant covers later tasks of that agent, and each of those tasks is applied the same way. The write names the agent's workload identity. Each identity has a sponsor, a narrow scope, and no standing administrator role.
 
 ## This slice
 
-The demo estate in `ztagent/demo.py` is the test of the charter. `python -m ztagent requests` shows the task that is waiting. The ranked report stays hidden until a person authorizes the assessor.
-
-Next slices, in order:
-
-1. A read-only directory connector. The cartographer asks a person before it reads a tenant, and it writes the map into the audit log.
-2. Write-back only for tasks a person authorized, including tasks covered by a full-task grant. The enforcer reads the grant event and records `applied: true` after the change.
-3. Device attestation, data sensitivity, and alert connectors, so a confirmed token theft becomes a new source event the enforcer can suggest from.
-4. Running each of these agents as a workload identity with scoped permissions, no standing administrator, and an audit event for every change it applies.
+The demo estate in `ztagent/demo.py` is the test of the charter. `python -m ztagent requests` shows the task that is waiting. The ranked report stays hidden until a person authorizes the assessor. The five agent identities are on the mapped estate, and the charter check refuses a map in which one of them holds standing administrator access.
 
 ZTAgent is the first principal that has to satisfy the charter.

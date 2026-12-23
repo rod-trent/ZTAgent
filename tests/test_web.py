@@ -39,7 +39,7 @@ class DemoSessionTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         pending = [item["id"] for item in data["requests"] if item["status"] == "pending"]
         self.assertIn("assessor:rank", pending)
-        self.assertEqual(data["map"]["principals"], 10)
+        self.assertEqual(data["map"]["principals"], 15)
         self.assertTrue(data["events"])
 
     def test_full_enforcer_grant_leaves_the_registrar_waiting(self) -> None:
@@ -106,7 +106,7 @@ class DemoSessionTests(unittest.TestCase):
                 port,
                 {"action": "authorize", "events": first["events"], "target": "cartographer:map", "by": "Ada Lopez"},
             )
-            self.assertEqual(posted["map"]["principals"], 10)
+            self.assertEqual(posted["map"]["principals"], 15)
         finally:
             server.shutdown()
             server.server_close()

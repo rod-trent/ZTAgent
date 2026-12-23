@@ -38,7 +38,7 @@ python -m ztagent audit --json --agent evidence --after evt-0004
 python -m ztagent assess
 ```
 
-The audit log is `.ztagent/audit.jsonl`. Pass `--ledger` to write it somewhere else. Authorizing a task records the decision. It does not change a tenant.
+The audit log is `.ztagent/audit.jsonl`. Pass `--ledger` to write it somewhere else. The cartographer reads the directory only after the map is authorized. Authorizing a gap applies that change to the mapped estate. Set `ZT_GRAPH_TENANT`, `ZT_GRAPH_CLIENT_ID`, and `ZT_GRAPH_CLIENT_SECRET` to read a Microsoft Graph tenant. Without those, the map is the Contoso fixture.
 
 ## Agents
 

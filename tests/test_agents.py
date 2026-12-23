@@ -64,7 +64,7 @@ class AgentFlowTests(unittest.TestCase):
             if event.kind == "task_accepted" and event.request_id == "cartographer:map"
         )
         self.assertIn(accept.id, rank.sources)
-        self.assertIn("10 principals", accept.message)
+        self.assertIn("15 principals", accept.message)
 
     def test_ranking_opens_one_request_per_owning_agent(self) -> None:
         self._authorize("cartographer:map")
@@ -105,7 +105,7 @@ class AgentFlowTests(unittest.TestCase):
             if event.kind == "task_accepted"
             and event.request_id == "registrar:agent_as_human:g-copilot-finance"
         )
-        self.assertFalse(accepted.data["applied"])  # type: ignore[index]
+        self.assertTrue(accepted.data["applied"])  # type: ignore[index]
 
     def test_full_task_is_optional_and_does_not_cover_another_agent(self) -> None:
         authorize_task(

@@ -21,8 +21,8 @@ from ztagent.agents import (
     views,
 )
 from ztagent.auditlog import activity, render_audit, render_events_json
-from ztagent.demo import contoso
 from ztagent.engine import assess
+from ztagent.estate import latest_graph
 from ztagent.report import render, to_json
 
 
@@ -150,7 +150,11 @@ def _assess(ledger: Path, *, as_json: bool) -> int:
         print("The assessor is not authorized to rank paths.")
         print(render_queue(state), end="")
         return 1
-    assessment = assess(contoso())
+    graph = latest_graph(state.events)
+    if graph is None:
+        print("The cartographer has not published a map.")
+        return 1
+    assessment = assess(graph)
     authorizations = {
         packet_id: {
             "agent": item.agent,
@@ -169,7 +173,10 @@ def _graph(ledger: Path) -> int:
         print("The cartographer is not authorized to publish the map.")
         print(render_queue(state), end="")
         return 1
-    graph = contoso()
+    graph = latest_graph(state.events)
+    if graph is None:
+        print("The cartographer has not published a map.")
+        return 1
     lines = [f"Estate: {graph.name}", "", "Principals"]
     for principal in graph.principals.values():
         flags = []
