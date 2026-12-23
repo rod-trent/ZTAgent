@@ -108,6 +108,8 @@ def _packet_lines(
         f"   Factors: {factors}",
         f"   Evidence: {evidence}",
     ]
+    if packet.side_effects is not None:
+        lines.append(f"   If applied: {packet.side_effects.summary}")
     if authorization:
         lines.append(
             f"   Agent: {authorization['agent']}  "
@@ -121,6 +123,26 @@ def _index(assessment: Assessment, disposition: Disposition) -> list[str]:
     if not matched:
         return ["  None"]
     return [f"  {packet.id}  {packet.title}" for packet in matched]
+
+
+def _side_effects(packet: DecisionPacket) -> dict[str, Any] | None:
+    effects = packet.side_effects
+    if effects is None:
+        return None
+    return {
+        "closes": list(effects.closes),
+        "opens": list(effects.opens),
+        "score_deltas": [
+            {
+                "packet_id": item.packet_id,
+                "before": item.before,
+                "after": item.after,
+                "delta": item.delta,
+            }
+            for item in effects.score_deltas
+        ],
+        "summary": effects.summary,
+    }
 
 
 def _packet_dict(
@@ -146,6 +168,7 @@ def _packet_dict(
         "principal_id": packet.principal_id,
         "resource_id": packet.resource_id,
         "executed": packet.executed,
+        "side_effects": _side_effects(packet),
     }
     if authorization:
         payload["agent"] = authorization["agent"]

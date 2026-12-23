@@ -80,6 +80,7 @@ class Principal:
     name: str
     kind: PrincipalKind
     owner_id: str | None = None
+    sponsor_id: str | None = None
     strong_auth: bool = False
     attested: bool = False
     uses_human_delegation: bool = False
@@ -129,6 +130,29 @@ class RuleHit:
 
 
 @dataclass(frozen=True)
+class ScoreDelta:
+    """How one packet's score moves if the proposed fix is applied."""
+
+    packet_id: str
+    before: int
+    after: int
+
+    @property
+    def delta(self) -> int:
+        return self.after - self.before
+
+
+@dataclass(frozen=True)
+class SideEffects:
+    """What the proposed fix closes, and what it opens or changes."""
+
+    closes: tuple[str, ...]
+    opens: tuple[str, ...]
+    score_deltas: tuple[ScoreDelta, ...]
+    summary: str
+
+
+@dataclass(frozen=True)
 class DecisionPacket:
     """A recommendation. `executed` stays false until a later write-back slice."""
 
@@ -148,6 +172,7 @@ class DecisionPacket:
     principal_id: str
     resource_id: str | None
     executed: bool = False
+    side_effects: SideEffects | None = None
 
 
 @dataclass(frozen=True)

@@ -46,7 +46,7 @@ The audit log is `.ztagent/audit.jsonl`. Pass `--ledger` to write it somewhere e
 | --- | --- |
 | Cartographer | Map principals, resources, and grants |
 | Assessor | Rank every path and hand each gap to the agent that owns it |
-| Registrar | AI agents: own identity, scoped tools, and an owner |
+| Registrar | AI agents: own identity, scoped tools, and a sponsor |
 | Enforcer | Consents, standing privilege, credentials, exceptions, attestation |
 | Evidence | Record each human decision for the other agents to read |
 
@@ -58,7 +58,9 @@ After the map and the ranking are authorized:
 
 1. **Contoso Research Copilot** writing the finance workbook as Ada Lopez. The registrar asks for a workload identity. Authorizing that request does not authorize the same copilot's mailbox task.
 2. **Fabric MCP Gateway**, which received write access to every SharePoint site yesterday.
-3. **Legacy Sync**, an ownerless app with directory write and a 400-day secret. The enforcer recommends rotation because the path is still live.
+3. **Legacy Sync**, an ownerless app with directory write and a 400-day secret. The enforcer recommends rotation because the path is still live. The packet also shows the other side of the fix: making Ada the owner closes the missing-owner finding, lowers the consent and secret scores by the unowned points, and opens a path where she can add a credential and sign in as the app.
+
+Ada sponsors the research copilot and the MCP gateway. A sponsor answers for the agent and cannot add its credentials. She owns the vendor connector and Nightly ETL, and those ownership edges are ranked as standing paths that do not require her Global Administrator role to be active.
 
 Cold and expired paths are recommended as safe to authorize. That recommendation still waits for a person, unless the person used `--full` for the enforcer. Ada Lopez's just-in-time Global Administrator stays clear.
 

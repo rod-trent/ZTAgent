@@ -60,6 +60,14 @@ CREDENTIAL_KINDS = frozenset(
         PrincipalKind.AI_AGENT,
     }
 )
+# A credential lets the caller act as the app. Delegated user grants do not.
+APP_CREDENTIAL_MECHANISMS = frozenset(
+    {
+        Mechanism.OAUTH_CONSENT,
+        Mechanism.AGENT_TOOL,
+        Mechanism.DIRECTORY_ROLE,
+    }
+)
 
 
 def evaluate(graph: TrustGraph) -> list[RuleHit]:
@@ -96,7 +104,59 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         unowned = _unowned_principal(graph, principal)
         if unowned is not None:
             hits.append(unowned)
+        credential = _owner_can_add_credential(graph, principal)
+        if credential is not None:
+            hits.append(credential)
     return hits
+
+
+def accountable(principal: Principal) -> bool:
+    """True when a person is named for this non-human.
+
+    An AI agent is accountable when it has a sponsor or an owner. A sponsor
+    cannot add credentials. Other non-humans are accountable through an owner.
+    """
+
+    if principal.kind == PrincipalKind.AI_AGENT:
+        return principal.sponsor_id is not None or principal.owner_id is not None
+    return principal.owner_id is not None
+
+
+def proposed_person(graph: TrustGraph) -> Principal | None:
+    """The human the estate already relies on for ownership or sponsorship."""
+
+    humans = [item for item in graph.principals.values() if item.kind == PrincipalKind.HUMAN]
+    if not humans:
+        return None
+
+    def weight(person: Principal) -> tuple[int, str]:
+        named = sum(
+            1
+            for item in graph.principals.values()
+            if item.owner_id == person.id or item.sponsor_id == person.id
+        )
+        return (named, person.id)
+
+    return max(humans, key=weight)
+
+
+def credential_grant(graph: TrustGraph, principal: Principal) -> Grant | None:
+    """The hottest grant a stolen app credential could exercise."""
+
+    grants = [
+        grant
+        for grant in graph.grants.values()
+        if grant.principal_id == principal.id and grant.mechanism in APP_CREDENTIAL_MECHANISMS
+    ]
+    if not grants:
+        return None
+
+    def sort_key(grant: Grant) -> tuple[int, int, str]:
+        resource = graph.resource(grant.resource_id)
+        capable = 1 if is_broad(grant.permission) or is_privileged(grant.permission) else 0
+        return (resource.sensitivity.weight, capable, grant.id)
+
+    return max(grants, key=sort_key)
 
 
 def hottest_grant(graph: TrustGraph, principal: Principal) -> Grant | None:
@@ -248,7 +308,8 @@ def _fresh_broad_agent_tool(
             f"person, and the tool scope is broad."
         ),
         action=(
-            f"Confirm the scope of grant {grant.id} with the owner of {principal.name}. "
+            f"Confirm the scope of grant {grant.id} with the "
+            f"{'sponsor' if principal.sponsor_id else 'owner'} of {principal.name}. "
             f"Replace {grant.permission} on {resource.name} with the smallest tool "
             f"permission that still does the job."
         ),
@@ -465,47 +526,125 @@ def _stale_secret(graph: TrustGraph, principal: Principal) -> RuleHit | None:
 def _unowned_principal(graph: TrustGraph, principal: Principal) -> RuleHit | None:
     if principal.kind not in NHI_KINDS:
         return None
-    if principal.owner_id is not None:
+    if accountable(principal):
         return None
     created = principal.created_days_ago
     sensitive = reaches_sensitive(graph, principal)
     grant = hottest_grant(graph, principal)
     resource = graph.resource(grant.resource_id) if grant is not None else None
+    person = proposed_person(graph)
+    ai_agent = principal.kind == PrincipalKind.AI_AGENT
+    role = "sponsor" if ai_agent else "owner"
+    who = person.name if person is not None else "an accountable person"
     if created < OWNER_GRACE_DAYS:
         disposition = Disposition.WATCH
         reach = "It can reach sensitive data." if sensitive else "It has no sensitive grant yet."
         action = (
-            f"Assign an owner to {principal.name} before it is {OWNER_GRACE_DAYS} days old "
+            f"Assign {who} as {role} of {principal.name} before it is {OWNER_GRACE_DAYS} days old "
             f"({created} days old now). {reach}"
         )
         evidence = {"watch_because": "inside_owner_grace"}
     elif sensitive:
         disposition = Disposition.APPROVE
         action = (
-            f"Assign an accountable owner to {principal.name} or disable it. It is "
+            f"Assign {who} as {role} of {principal.name} or disable it. It is "
             f"{created} days old and can reach sensitive data."
         )
         evidence = {}
     else:
         disposition = Disposition.WATCH
         action = (
-            f"Assign an owner to {principal.name} or remove it if it is abandoned. It is "
+            f"Assign {who} as {role} of {principal.name} or remove it if it is abandoned. It is "
             f"{created} days old and has no sensitive grant."
         )
         evidence = {"watch_because": "no_sensitive_path"}
+    if person is not None:
+        evidence["proposed_person_id"] = person.id
+    if ai_agent:
+        evidence["accountability"] = "sponsor"
+        title = "AI principal has no sponsor"
+        summary = (
+            f"{principal.name} has no sponsor. A sponsor answers for the agent and "
+            f"does not manage its credentials."
+        )
+        rollback = f"Clear the sponsor on {principal.name} if that assignment was wrong."
+    else:
+        evidence["accountability"] = "owner"
+        title = "Non-human principal has no owner"
+        summary = f"{principal.name} ({principal.kind.value}) has no accountable owner."
+        rollback = (
+            f"Clear the owner on {principal.name} if that assignment was wrong, and "
+            f"re-enable the principal if it was disabled."
+        )
     return _hit(
         rule_id="unowned_principal",
         scope="principal",
         disposition=disposition,
-        title="Non-human principal has no owner",
-        summary=f"{principal.name} ({principal.kind.value}) has no accountable owner.",
+        title=title,
+        summary=summary,
         action=action,
         impact=_principal_impact(graph, principal),
-        rollback=(
-            f"Clear the owner on {principal.name} if that assignment was wrong, and "
-            f"re-enable the principal if it was disabled."
-        ),
+        rollback=rollback,
         principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence=evidence,
+    )
+
+
+def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> RuleHit | None:
+    if principal.kind not in CREDENTIAL_KINDS or principal.owner_id is None:
+        return None
+    owner = graph.principals.get(principal.owner_id)
+    if owner is None:
+        return None
+    grant = credential_grant(graph, principal)
+    if grant is None:
+        return None
+    resource = graph.resource(grant.resource_id)
+    capable = (
+        is_broad(grant.permission)
+        or is_privileged(grant.permission)
+        or resource.sensitivity in SENSITIVE
+    )
+    disposition = Disposition.APPROVE if capable else Disposition.WATCH
+    if principal.kind == PrincipalKind.AI_AGENT:
+        action = (
+            f"Replace {owner.name} as owner of {principal.name} with a sponsor. "
+            f"A sponsor answers for the agent and cannot add a credential. "
+            f"Move {principal.name} to a managed identity or a federated credential."
+        )
+    else:
+        action = (
+            f"Remove {owner.name} as owner of {principal.name}, or require approval "
+            f"before a credential is added. Prefer a managed identity or a federated "
+            f"credential so ownership does not carry {grant.permission} on {resource.name}."
+        )
+    evidence = {
+        "owner_id": owner.id,
+        "owned_id": principal.id,
+        "owned_name": principal.name,
+        "credential_grant_id": grant.id,
+    }
+    if not capable:
+        evidence["watch_because"] = "narrow_owned_access"
+    return _hit(
+        rule_id="owner_can_add_credential",
+        scope="principal",
+        disposition=disposition,
+        title="Owner can add a credential and sign in as the app",
+        summary=(
+            f"{owner.name} owns {principal.name}. An owner can add a secret or certificate "
+            f"and authenticate as {principal.name}, which holds {grant.permission} on "
+            f"{resource.name}. That path does not require a directory role to be active."
+        ),
+        action=action,
+        impact=(
+            f"{owner.name} -> credential on {principal.name} -> {resource.name} "
+            f"({resource.sensitivity.value}) via {grant.permission}"
+        ),
+        rollback=f"Restore {owner.name} as owner of {principal.name}.",
+        principal=owner,
         grant=grant,
         resource=resource,
         evidence=evidence,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ztagent.models import (
     Assessment,
     ClearPath,
@@ -17,7 +19,8 @@ from ztagent.models import (
 )
 from ztagent.policy import is_privileged
 from ztagent.rules import evaluate
-from ztagent.score import score_path
+from ztagent.score import score_owner_credential, score_path
+from ztagent.sideeffects import side_effects
 
 MODE = "read-only"
 
@@ -33,9 +36,17 @@ _SENSITIVE = frozenset({Sensitivity.HIGH, Sensitivity.CRITICAL})
 
 
 def assess(graph: TrustGraph) -> Assessment:
-    packets = tuple(sorted((_packet(hit) for hit in evaluate(graph)), key=_sort_key))
+    ranked = rank(graph)
+    packets = tuple(
+        replace(packet, side_effects=side_effects(graph, packet, rank)) for packet in ranked
+    )
     flagged_grants = {packet.grant_id for packet in packets if packet.grant_id}
-    flagged_principals = {packet.principal_id for packet in packets}
+    flagged_principals = {
+        packet.evidence.get("owned_id", packet.principal_id)
+        if packet.rule_id == "owner_can_add_credential"
+        else packet.principal_id
+        for packet in packets
+    }
     clear: list[ClearPath] = []
     for grant in sorted(graph.grants.values(), key=lambda item: item.id):
         if grant.id in flagged_grants or grant.principal_id in flagged_principals:
@@ -60,6 +71,12 @@ def assess(graph: TrustGraph) -> Assessment:
         packets=packets,
         clear_paths=tuple(clear),
     )
+
+
+def rank(graph: TrustGraph) -> tuple[DecisionPacket, ...]:
+    """Rank packets without simulating each fix. Side effects call this."""
+
+    return tuple(sorted((_packet(graph, hit) for hit in evaluate(graph)), key=_sort_key))
 
 
 def ai_reachable(principal: Principal, grant: Grant | None, resource: Resource | None) -> bool:
@@ -91,16 +108,27 @@ def ai_reachable(principal: Principal, grant: Grant | None, resource: Resource |
     return False
 
 
-def _packet(hit: RuleHit) -> DecisionPacket:
-    scored = score_path(hit.principal, hit.grant, hit.resource, hit.rule_id)
-    subject = hit.principal.id if hit.scope == "principal" else _require_grant(hit).id
+def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
+    if hit.rule_id == "owner_can_add_credential":
+        owned = graph.principal(hit.evidence["owned_id"])
+        grant = _require_grant(hit)
+        resource = hit.resource if hit.resource is not None else graph.resource(grant.resource_id)
+        scored = score_owner_credential(hit.principal, owned, grant, resource)
+        subject = f"{hit.principal.id}:{owned.id}"
+    else:
+        scored = score_path(hit.principal, hit.grant, hit.resource, hit.rule_id)
+        subject = hit.principal.id if hit.scope == "principal" else _require_grant(hit).id
     return DecisionPacket(
         id=f"{hit.rule_id}:{subject}",
         rule_id=hit.rule_id,
         disposition=hit.disposition,
         score=scored.total,
         factors=scored.factors,
-        ai_reachable=ai_reachable(hit.principal, hit.grant, hit.resource),
+        ai_reachable=(
+            True
+            if hit.rule_id == "owner_can_add_credential"
+            else ai_reachable(hit.principal, hit.grant, hit.resource)
+        ),
         title=hit.title,
         summary=hit.summary,
         action=hit.action,
@@ -135,6 +163,8 @@ def _evidence(hit: RuleHit) -> dict[str, str]:
     }
     if principal.owner_id is not None:
         data["owner_id"] = principal.owner_id
+    if principal.sponsor_id is not None:
+        data["sponsor_id"] = principal.sponsor_id
     if principal.secret_age_days is not None:
         data["secret_age_days"] = str(principal.secret_age_days)
     if principal.last_used_days is not None:

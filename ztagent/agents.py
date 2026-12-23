@@ -33,7 +33,7 @@ AGENTS = (CARTOGRAPHER, ASSESSOR, REGISTRAR, ENFORCER, EVIDENCE)
 AGENT_TASK = {
     CARTOGRAPHER: "Map principals, resources, and grants into the trust graph.",
     ASSESSOR: "Rank every path and hand each gap to the agent that owns it.",
-    REGISTRAR: "Admit AI agents as principals with their own identity, scoped tools, and an owner.",
+    REGISTRAR: "Admit AI agents as principals with their own identity, scoped tools, and a sponsor.",
     ENFORCER: "Change standing access, consents, credentials, exceptions, and attestation.",
     EVIDENCE: "Record each human decision so the other agents can read it.",
 }
@@ -64,6 +64,7 @@ class TaskRecord:
     rule_id: str
     sources: tuple[str, ...]
     impact: str
+    side_effects: dict
 
 
 @dataclass
@@ -94,6 +95,7 @@ class TaskView:
     via: str
     packet_id: str
     rule_id: str
+    side_effects: dict
 
 
 def utc_now() -> str:
@@ -104,6 +106,14 @@ def default_ledger(path: Path | None) -> Path:
     if path is not None:
         return path
     return Path(".ztagent") / "audit.jsonl"
+
+
+def _edge_count(graph: TrustGraph) -> int:
+    return sum(
+        1
+        for principal in graph.principals.values()
+        if principal.owner_id or principal.sponsor_id
+    )
 
 
 def owner_for(packet: DecisionPacket) -> str:
@@ -171,6 +181,7 @@ def views(state: LogState) -> tuple[TaskView, ...]:
                 via=via,
                 packet_id=record.packet_id,
                 rule_id=record.rule_id,
+                side_effects=record.side_effects,
             )
         )
     items.sort(key=lambda item: (_agent_order(item.agent), -(item.score or 0), item.id))
@@ -268,6 +279,7 @@ def replay(events: list[AuditEvent]) -> LogState:
                 rule_id=str(data.get("rule_id", "")),
                 sources=event.sources,
                 impact=str(data.get("impact", "")),
+                side_effects=data.get("side_effects") if isinstance(data.get("side_effects"), dict) else {},
             )
         elif event.kind == "authorization_requested":
             state.requested.add(event.request_id)
@@ -524,6 +536,7 @@ def _gap_suggestion(packet: dict[str, Any], rank_event_id: str, state: LogState)
             "score": packet["score"],
             "packet_id": packet["id"],
             "rule_id": rule_id,
+            "side_effects": packet.get("side_effects") or {},
         },
     )
 
@@ -573,7 +586,8 @@ def _acceptance(
     if record.id == MAP_ID:
         message = (
             f"Mapped {graph.name}: {len(graph.principals)} principals, "
-            f"{len(graph.resources)} resources, {len(graph.grants)} paths."
+            f"{len(graph.resources)} resources, {len(graph.grants)} paths, "
+            f"{_edge_count(graph)} ownership and sponsor edges."
         )
         data.update(
             {
@@ -581,6 +595,7 @@ def _acceptance(
                 "principals": len(graph.principals),
                 "resources": len(graph.resources),
                 "paths": len(graph.grants),
+                "accountability_edges": _edge_count(graph),
             }
         )
     elif record.id == RANK_ID:
@@ -625,6 +640,27 @@ def _packet_source(packet: DecisionPacket) -> dict[str, Any]:
         "recommendation": packet.disposition.value,
         "score": packet.score,
         "ai_reachable": packet.ai_reachable,
+        "side_effects": _side_effect_source(packet),
+    }
+
+
+def _side_effect_source(packet: DecisionPacket) -> dict[str, Any]:
+    effects = packet.side_effects
+    if effects is None:
+        return {}
+    return {
+        "closes": list(effects.closes),
+        "opens": list(effects.opens),
+        "score_deltas": [
+            {
+                "packet_id": item.packet_id,
+                "before": item.before,
+                "after": item.after,
+                "delta": item.delta,
+            }
+            for item in effects.score_deltas
+        ],
+        "summary": effects.summary,
     }
 
 

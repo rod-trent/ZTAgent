@@ -16,7 +16,7 @@ The audit log is the source they share. A person reads it as a narrative. An age
 | --- | --- | --- |
 | Cartographer | Map principals, resources, and grants | No map has been requested |
 | Assessor | Rank every path and name the owner of each gap | The cartographer's map was authorized and accepted |
-| Registrar | Give AI agents their own identity, scoped tools, and an owner | The assessor recorded a gap that belongs to an AI principal |
+| Registrar | Give AI agents their own identity, scoped tools, and a sponsor | The assessor recorded a gap that belongs to an AI principal |
 | Enforcer | Change consents, standing privilege, credentials, exceptions, and attestation | The assessor recorded an access gap |
 | Evidence | Record the human decision for other agents to read | A task was authorized or denied |
 
@@ -30,7 +30,7 @@ The recommendation on a gap is still `auto`, `approve`, or `watch`. That is the 
 
 Thresholds are constants in `ztagent/policy.py`.
 
-A path is **cold** when it is at least 90 days old and has not been used for 90 days. A grant created this week is drift, even with no use yet, and it stays on approve. A secret older than 90 days is rotated when the principal is still in use, and disabled when the principal is cold. An ownerless non-human principal has 14 days to gain an owner before a sensitive path becomes an approve packet.
+A path is **cold** when it is at least 90 days old and has not been used for 90 days. A grant created this week is drift, even with no use yet, and it stays on approve. A secret older than 90 days is rotated when the principal is still in use, and disabled when the principal is cold. An ownerless non-human principal has 14 days to gain an owner before a sensitive path becomes an approve packet. An AI agent is accountable when it has a sponsor. A sponsor answers for the agent and cannot add its credentials. An owner can.
 
 | Recommendation | What the agent tells the person |
 | --- | --- |
@@ -41,6 +41,8 @@ A path is **cold** when it is at least 90 days old and has not been used for 90 
 The connector sets `AccessException.expired`. The engine does not parse the expiry date, so the clock and the timezone stay with the system that recorded the exception.
 
 Broad means a permission in the mail, file, site, and directory set in `policy.py`, or any permission ending in `.All`. `Mail.Read` is broad because an agent can copy the mailbox. `Files.Read.Selected` is not. Privileged directory roles are a separate list. Just-in-time assignment of those roles produces no standing-role packet. Ada Lopez and Chris Berg in the demo hold the same Global Administrator role. Only the standing assignment produces a packet.
+
+Ownership is an edge in both directions. The cartographer records who owns or sponsors each non-human. The assessor also ranks what a person can reach through an app they own: an owner can add a credential and sign in as that app, without activating a directory role. A sponsor edge does not create that path.
 
 ## Score
 
@@ -64,10 +66,13 @@ Every packet carries:
 - `action` and `rollback`
 - `evidence` copied from the graph, plus `auto_because` or `watch_because` when the charter used a threshold
 - `executed`, false in this slice
+- `side_effects`: the packets the fix closes, the packets it opens, and the score changes on findings that remain
+
+The side-effect view is a simulation. The engine clones the graph, applies the proposed fix, and ranks again. Assigning Ada as owner of Legacy Sync closes the missing-owner finding, drops the unowned points on the consent and the secret, and opens the path where Ada can add a credential and use the app's directory write. Assigning Ada as sponsor of an AI agent closes the missing-sponsor finding and opens no credential path.
 
 Rollback undoes the recommended action. It does not quietly substitute a stricter end state. Restoring a standing role restores the standing role.
 
-Clear paths are grants whose principal and grant produced no packet. In the demo that set is Ada's just-in-time Global Administrator, Ada's wiki read, and the Nightly ETL managed identity.
+Clear paths are grants whose principal and grant produced no packet. In the demo that set is Ada's just-in-time Global Administrator and Ada's wiki read. Nightly ETL's own grant is narrow, and the separate finding is that Ada owns the app and can add a credential.
 
 ## Graph
 

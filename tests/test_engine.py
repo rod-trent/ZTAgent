@@ -37,6 +37,7 @@ DEMO_ORDER = [
     "broad_data_consent:g-legacy-dir",
     "stale_secret:p-legacy",
     "unowned_principal:p-legacy",
+    "owner_can_add_credential:p-ada:p-vendor",
     "broad_data_consent:g-webhook-mail",
     "stale_secret:p-webhook",
     "unowned_principal:p-webhook",
@@ -44,6 +45,7 @@ DEMO_ORDER = [
     "standing_privileged_role:g-chris-ga",
     "unattested_sensitive_access:g-guest-payroll",
     "unowned_principal:p-pilot",
+    "owner_can_add_credential:p-ada:p-etl",
 ]
 
 DEMO_DISPOSITIONS = {
@@ -53,6 +55,7 @@ DEMO_DISPOSITIONS = {
     "broad_data_consent:g-legacy-dir": "approve",
     "stale_secret:p-legacy": "approve",
     "unowned_principal:p-legacy": "approve",
+    "owner_can_add_credential:p-ada:p-vendor": "approve",
     "broad_data_consent:g-webhook-mail": "auto",
     "stale_secret:p-webhook": "auto",
     "unowned_principal:p-webhook": "approve",
@@ -60,6 +63,7 @@ DEMO_DISPOSITIONS = {
     "standing_privileged_role:g-chris-ga": "auto",
     "unattested_sensitive_access:g-guest-payroll": "approve",
     "unowned_principal:p-pilot": "watch",
+    "owner_can_add_credential:p-ada:p-etl": "watch",
 }
 
 
@@ -140,7 +144,7 @@ class CharterTests(unittest.TestCase):
         result = assess(contoso())
         self.assertEqual(
             [path.grant_id for path in result.clear_paths],
-            ["g-ada-ga", "g-ada-wiki", "g-etl-ledger"],
+            ["g-ada-ga", "g-ada-wiki"],
         )
         ada_ga = next(path for path in result.clear_paths if path.grant_id == "g-ada-ga")
         self.assertFalse(ada_ga.standing)
@@ -156,6 +160,41 @@ class CharterTests(unittest.TestCase):
         self.assertIn("sensitivity:critical", names)
         self.assertIn("delegation", names)
         self.assertFalse(packet.executed)
+
+    def test_assigning_an_owner_opens_the_credential_path(self) -> None:
+        packet = next(
+            item for item in assess(contoso()).packets if item.id == "unowned_principal:p-legacy"
+        )
+        effects = packet.side_effects
+        self.assertIsNotNone(effects)
+        self.assertIn("unowned_principal:p-legacy", effects.closes)
+        self.assertIn("owner_can_add_credential:p-ada:p-legacy", effects.opens)
+        deltas = {item.packet_id: item.delta for item in effects.score_deltas}
+        self.assertEqual(deltas["broad_data_consent:g-legacy-dir"], -10)
+        self.assertEqual(deltas["stale_secret:p-legacy"], -10)
+        self.assertIn("Ada Lopez", packet.action)
+        self.assertIn("owner", packet.action)
+
+    def test_sponsor_closes_the_gap_without_opening_a_credential_path(self) -> None:
+        packets = {item.id: item for item in assess(contoso()).packets}
+        self.assertNotIn("owner_can_add_credential:p-ada:p-copilot", packets)
+        self.assertNotIn("owner_can_add_credential:p-ada:p-mcp", packets)
+        pilot = packets["unowned_principal:p-pilot"]
+        self.assertIn("sponsor", pilot.action)
+        self.assertEqual(pilot.side_effects.opens, ())
+        self.assertIn("unowned_principal:p-pilot", pilot.side_effects.closes)
+
+    def test_owner_credential_path_does_not_need_an_active_role(self) -> None:
+        packet = next(
+            item
+            for item in assess(contoso()).packets
+            if item.id == "owner_can_add_credential:p-ada:p-vendor"
+        )
+        self.assertTrue(packet.ai_reachable)
+        self.assertIn("does not require a directory role", packet.summary)
+        self.assertIn("owner_credential", [name for name, _points in packet.factors])
+        names = [path.grant_id for path in assess(contoso()).clear_paths]
+        self.assertIn("g-ada-ga", names)
 
     def test_live_secret_is_not_auto_disabled(self) -> None:
         packets = {packet.id: packet for packet in assess(contoso()).packets}

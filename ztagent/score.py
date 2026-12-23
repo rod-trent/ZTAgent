@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ztagent.models import Grant, Principal, PrincipalKind, Resource, Sensitivity
+from ztagent.rules import accountable
 from ztagent.policy import (
     DRIFT_DAYS,
     LIVE_USE_DAYS,
@@ -50,6 +51,7 @@ DRIFT_POINTS = 14
 LIVE_USE_POINTS = 10
 COLD_POINTS = -10
 EXPIRED_EXCEPTION_POINTS = 18
+OWNER_CREDENTIAL_POINTS = 16
 
 # Added on top of the path so two packets about the same grant still separate.
 RULE_POINTS = {
@@ -61,6 +63,7 @@ RULE_POINTS = {
     "stale_secret": 4,
     "unowned_principal": 4,
     "unattested_sensitive_access": 6,
+    "owner_can_add_credential": 10,
 }
 
 # Device health is a human, guest, device, and workload control.
@@ -122,7 +125,7 @@ def score_path(
     if principal.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST} and not principal.strong_auth:
         add("weak_auth", WEAK_AUTH_POINTS)
 
-    if principal.kind in NHI_KINDS and principal.owner_id is None:
+    if principal.kind in NHI_KINDS and not accountable(principal):
         add("unowned", UNOWNED_POINTS)
 
     if principal.secret_age_days is not None and principal.secret_age_days > SECRET_MAX_DAYS:
@@ -145,4 +148,33 @@ def score_path(
         add("expired_exception", EXPIRED_EXCEPTION_POINTS)
 
     add(f"rule:{rule_id}", RULE_POINTS.get(rule_id, 0))
+    return Score(sum(points for _, points in factors), tuple(factors))
+
+
+def score_owner_credential(
+    owner: Principal,
+    owned: Principal,
+    grant: Grant,
+    resource: Resource,
+) -> Score:
+    """Score the owner signing in as the app.
+
+    Blast radius comes from the app's grant. The actor is the owner, and the
+    ownership itself is standing even when the owner's directory role is not.
+    """
+
+    scored = score_path(owned, grant, resource, "owner_can_add_credential")
+    factors = [
+        (name, points)
+        for name, points in scored.factors
+        if not name.startswith("kind:") and name != "unowned" and name != "delegation"
+    ]
+    factors.append((f"kind:{owner.kind.value}", KIND_POINTS[owner.kind]))
+    if owner.kind in ATTESTATION_KINDS and not owner.attested:
+        factors.append(("unattested", UNATTESTED_POINTS))
+    if owner.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST} and not owner.strong_auth:
+        factors.append(("weak_auth", WEAK_AUTH_POINTS))
+    factors.append(("owner_credential", OWNER_CREDENTIAL_POINTS))
+    if not grant.standing:
+        factors.append(("standing", STANDING_POINTS))
     return Score(sum(points for _, points in factors), tuple(factors))

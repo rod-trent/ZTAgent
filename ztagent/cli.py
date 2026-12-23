@@ -179,8 +179,16 @@ def _graph(ledger: Path) -> int:
             flags.append("strong-auth")
         if principal.uses_human_delegation:
             flags.append("delegated-user")
-        if principal.owner_id is None and principal.kind.value not in {"human", "guest"}:
-            flags.append("no-owner")
+        if principal.sponsor_id:
+            flags.append(f"sponsor:{principal.sponsor_id}")
+        if principal.owner_id:
+            flags.append(f"owner:{principal.owner_id}")
+        if (
+            principal.owner_id is None
+            and principal.sponsor_id is None
+            and principal.kind.value not in {"human", "guest"}
+        ):
+            flags.append("no-sponsor" if principal.kind.value == "ai_agent" else "no-owner")
         suffix = f"  {', '.join(flags)}" if flags else ""
         lines.append(f"  {principal.id}  {principal.name}  {principal.kind.value}{suffix}")
     lines.extend(["", "Resources"])

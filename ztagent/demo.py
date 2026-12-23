@@ -7,6 +7,11 @@ The story the ranking should tell:
 - Fabric MCP Gateway has its own identity and, as of yesterday, write on every
   SharePoint site.
 - Legacy Sync is ownerless, still used, and holds directory write with a 400-day secret.
+  Assigning Ada as its owner closes that finding and opens a credential path.
+- Contoso Research Copilot and Fabric MCP Gateway have Ada as sponsor. A sponsor
+  answers for the agent and cannot add its credentials.
+- Ada owns Vendor Payroll Connector and Nightly ETL, so she can add a credential
+  and sign in as those apps without activating Global Administrator.
 - Abandoned Webhook has the same shape and has gone cold, so the charter marks
   the consent and the credential auto.
 - Chris Berg holds standing Global Administrator and has not used it in 140 days.
@@ -73,7 +78,7 @@ def contoso() -> TrustGraph:
             id="p-copilot",
             name="Contoso Research Copilot",
             kind=PrincipalKind.AI_AGENT,
-            owner_id="p-ada",
+            sponsor_id="p-ada",
             uses_human_delegation=True,
             created_days_ago=3,
             last_used_days=0,
@@ -84,7 +89,7 @@ def contoso() -> TrustGraph:
             id="p-mcp",
             name="Fabric MCP Gateway",
             kind=PrincipalKind.AI_AGENT,
-            owner_id="p-ada",
+            sponsor_id="p-ada",
             strong_auth=True,
             attested=True,
             created_days_ago=1,

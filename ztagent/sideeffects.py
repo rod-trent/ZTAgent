@@ -1,0 +1,127 @@
+"""Simulate a packet's fix and record what that fix opens.
+
+The engine stays read-only. The clone is discarded after the comparison.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from ztagent.models import (
+    DecisionPacket,
+    Grant,
+    Mechanism,
+    Principal,
+    PrincipalKind,
+    ScoreDelta,
+    SideEffects,
+    TrustGraph,
+)
+from ztagent.rules import proposed_person
+
+
+def clone_graph(graph: TrustGraph) -> TrustGraph:
+    copy = TrustGraph(graph.name)
+    for principal in graph.principals.values():
+        copy.add_principal(principal)
+    for resource in graph.resources.values():
+        copy.add_resource(resource)
+    for grant in graph.grants.values():
+        copy.add_grant(grant)
+    return copy
+
+
+def side_effects(graph: TrustGraph, packet: DecisionPacket, rank) -> SideEffects:
+    """Compare the ranked estate with the estate after this packet's fix."""
+
+    after = apply_fix(graph, packet)
+    before = {item.id: item.score for item in rank(graph)}
+    later = {item.id: item.score for item in rank(after)}
+    closes = tuple(sorted(packet_id for packet_id in before if packet_id not in later))
+    opens = tuple(sorted(packet_id for packet_id in later if packet_id not in before))
+    deltas = tuple(
+        ScoreDelta(packet_id, before[packet_id], later[packet_id])
+        for packet_id in sorted(before)
+        if packet_id in later and before[packet_id] != later[packet_id]
+    )
+    return SideEffects(closes, opens, deltas, _summary(closes, opens, deltas))
+
+
+def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
+    copy = clone_graph(graph)
+    rule = packet.rule_id
+    if rule == "unowned_principal":
+        _assign_accountability(copy, packet)
+    elif rule == "owner_can_add_credential":
+        owned_id = packet.evidence.get("owned_id", "")
+        owned = copy.principals.get(owned_id)
+        if owned is not None:
+            sponsor = owned.sponsor_id
+            if owned.kind == PrincipalKind.AI_AGENT and sponsor is None:
+                sponsor = packet.principal_id
+            copy.principals[owned.id] = replace(owned, owner_id=None, sponsor_id=sponsor)
+    elif rule == "stale_secret":
+        principal = copy.principals[packet.principal_id]
+        copy.principals[principal.id] = replace(principal, secret_age_days=0)
+    elif rule == "broad_data_consent" and packet.grant_id:
+        if packet.disposition.value == "auto":
+            copy.grants.pop(packet.grant_id, None)
+        else:
+            _narrow(copy, packet.grant_id)
+    elif rule == "fresh_broad_agent_tool" and packet.grant_id:
+        _narrow(copy, packet.grant_id)
+    elif rule == "agent_as_human" and packet.grant_id:
+        copy.grants.pop(packet.grant_id, None)
+        still_delegated = any(
+            item.principal_id == packet.principal_id and item.mechanism == Mechanism.DELEGATED_USER
+            for item in copy.grants.values()
+        )
+        if not still_delegated:
+            principal = copy.principals[packet.principal_id]
+            copy.principals[principal.id] = replace(principal, uses_human_delegation=False)
+    elif rule == "standing_privileged_role" and packet.grant_id:
+        grant = copy.grants[packet.grant_id]
+        copy.grants[grant.id] = replace(grant, standing=False)
+    elif rule == "expired_exception" and packet.grant_id:
+        copy.grants.pop(packet.grant_id, None)
+    elif rule == "unattested_sensitive_access":
+        principal = copy.principals[packet.principal_id]
+        copy.principals[principal.id] = replace(principal, attested=True)
+    return copy
+
+
+def _assign_accountability(graph: TrustGraph, packet: DecisionPacket) -> None:
+    principal = graph.principals[packet.principal_id]
+    person_id = packet.evidence.get("proposed_person_id")
+    if not person_id:
+        person = proposed_person(graph)
+        person_id = None if person is None else person.id
+    if not person_id:
+        return
+    if principal.kind == PrincipalKind.AI_AGENT:
+        graph.principals[principal.id] = replace(principal, sponsor_id=person_id)
+    else:
+        graph.principals[principal.id] = replace(principal, owner_id=person_id)
+
+
+def _narrow(graph: TrustGraph, grant_id: str) -> None:
+    grant = graph.grants[grant_id]
+    graph.grants[grant_id] = replace(grant, permission="Files.Read.Selected")
+
+
+def _summary(
+    closes: tuple[str, ...],
+    opens: tuple[str, ...],
+    deltas: tuple[ScoreDelta, ...],
+) -> str:
+    parts = []
+    if closes:
+        parts.append("Closes " + ", ".join(closes) + ".")
+    if opens:
+        parts.append("Opens " + ", ".join(opens) + ".")
+    if deltas:
+        moved = ", ".join(f"{item.packet_id} {item.delta:+d}" for item in deltas)
+        parts.append("Score changes: " + moved + ".")
+    if not parts:
+        return "The proposed fix closes this finding and opens no new path."
+    return " ".join(parts)
