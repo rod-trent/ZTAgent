@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
 def _requests(ledger: Path, *, include_closed: bool, as_json: bool) -> int:
     _events, state = sync_ledger(ledger)
     if as_json:
-        chosen = [item for item in views(state) if include_closed or item.status == "pending"]
+        chosen = [item for item in views(state) if include_closed or item.status in {"pending", "deferred"}]
         print(render_events_json_views(chosen), end="")
         return 0
     print(render_queue(state, include_closed=include_closed), end="")
@@ -235,6 +235,8 @@ def render_events_json_views(items: list[TaskView]) -> str:
             "via": item.via,
             "packet_id": item.packet_id,
             "rule_id": item.rule_id,
+            "side_effects": item.side_effects,
+            "assumption_note": item.assumption_note,
         }
         for item in items
     ]

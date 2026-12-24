@@ -22,7 +22,7 @@ The audit log is the source they share. A person reads it as a narrative. An age
 
 Authorizing a task records the decision. The cartographer then reads the directory and writes the map into the log. Authorizing a gap lets the owning agent apply that change and record `applied: true`. The result is the source for the next agent. The registrar and the enforcer read the assessor's accepted ranking. They do not run a second scoring pass of their own.
 
-A person authorizes one request by default. `--full` is the option to authorize that agent's whole task: every current request, and every later request that agent suggests. A full grant for the enforcer does not cover the registrar. A second full grant for the same agent is rejected and the rejection is logged.
+A person authorizes one request by default. `--full` is the option to authorize that agent's whole task: every current request, and every later request that agent suggests. A full grant for the enforcer does not cover the registrar. A second full grant for the same agent is rejected and the rejection is logged. A full grant applies a fix that opens no new finding. A fix that still opens a finding is held until the other fixes for that agent are done, then checked again. If it still opens a finding, it waits for a person.
 
 The recommendation on a gap is still `auto`, `approve`, or `watch`. That is the agent's advice. `auto` means the path is expired or cold and the agent recommends authorizing the change. It does not skip the person.
 
@@ -70,7 +70,7 @@ Every packet carries:
 
 The side-effect view is a simulation. The engine clones the graph, applies the proposed fix, and ranks again. Assigning Ada as owner of Legacy Sync closes the missing-owner finding, drops the unowned points on the consent and the secret, and opens the path where Ada can add a credential and use the app's directory write. Assigning Ada as sponsor of an AI agent closes the missing-sponsor finding and opens no credential path.
 
-The ranking stays in the log. A pending gap is checked again against the mapped estate as it is now. The queue shows the current score, recommendation, and side effects. If those no longer match the ranking, the task says what the ranking recorded. A finding that is gone is retired, and authorizing it does not change the estate.
+The ranking stays in the log. A pending gap is checked again against the mapped estate as it is now. The queue shows the current score, recommendation, and side effects. If those no longer match the ranking, the task says what the ranking recorded. A finding that is gone is retired, and authorizing it does not change the estate. A decided gap keeps the score, recommendation, and side effects the approver saw. If a fix opens a finding that the ranking did not contain, the owning agent suggests a task for it.
 
 Rollback undoes the recommended action. It does not quietly substitute a stricter end state. Restoring a standing role restores the standing role.
 

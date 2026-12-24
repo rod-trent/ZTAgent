@@ -134,6 +134,82 @@ class StaleRankingTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual({item.id: item.status for item in views(state)}[GRANT], "authorized")
 
+    def test_a_decided_owner_task_keeps_what_the_approver_saw(self) -> None:
+        authorize_task(self.ledger, "cartographer:map", full=False, by="Ada Lopez")
+        authorize_task(self.ledger, "assessor:rank", full=False, by="Ada Lopez")
+        authorize_task(self.ledger, THEFT, full=False, by="Ada Lopez")
+        authorize_task(self.ledger, OWNER, full=False, by="Ada Lopez")
+        _events, state = sync_ledger(self.ledger)
+        decided = next(item for item in views(state) if item.id == OWNER)
+        self.assertEqual(decided.status, "authorized")
+        self.assertEqual(decided.recommendation, "watch")
+        self.assertEqual(decided.score, 44)
+        self.assertEqual(decided.side_effects.get("opens"), [])
+        self.assertIn("114", decided.assumption_note)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = main(["--ledger", str(self.ledger), "requests", "--all"])
+        self.assertEqual(code, 0)
+        text = stdout.getvalue()
+        self.assertIn("recommend watch", text)
+        self.assertIn("score 44", text)
+        self.assertNotIn("owner_can_add_credential:p-ada:p-legacy", text)
+
+    def test_removing_the_payroll_grant_first_keeps_the_owner(self) -> None:
+        self._rank()
+        authorize_task(
+            self.ledger,
+            "enforcer:expired_exception:g-vendor-payroll",
+            full=False,
+            by="Ada Lopez",
+        )
+        events, state = sync_ledger(self.ledger)
+        by_id = {item.id: item for item in views(state)}
+        self.assertEqual(by_id["enforcer:owner_can_add_credential:p-ada:p-vendor"].status, "retired")
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertEqual(graph.principal("p-vendor").owner_id, "p-ada")
+        self.assertNotIn("g-vendor-payroll", graph.grants)
+        self.assertNotIn("enforcer:unowned_principal:p-vendor", by_id)
+
+    def test_removing_the_owner_first_opens_a_task_to_assign_one(self) -> None:
+        self._rank()
+        authorize_task(
+            self.ledger,
+            "enforcer:owner_can_add_credential:p-ada:p-vendor",
+            full=False,
+            by="Ada Lopez",
+        )
+        events, state = sync_ledger(self.ledger)
+        by_id = {item.id: item for item in views(state)}
+        opened = by_id["enforcer:unowned_principal:p-vendor"]
+        self.assertEqual(opened.status, "pending")
+        self.assertIn("owner_can_add_credential:p-ada:p-vendor", opened.side_effects.get("opens", []))
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertIsNone(graph.principal("p-vendor").owner_id)
+
+    def test_full_enforcer_holds_a_fix_that_still_opens_a_finding(self) -> None:
+        self._rank()
+        authorize_task(self.ledger, THEFT, full=False, by="Ada Lopez")
+        authorize_task(self.ledger, "enforcer", full=True, by="Ada Lopez")
+        events, state = sync_ledger(self.ledger)
+        by_id = {item.id: item for item in views(state)}
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertEqual(graph.principal("p-vendor").owner_id, "p-ada")
+        self.assertEqual(graph.principal("p-etl").owner_id, "p-ada")
+        self.assertNotIn("g-vendor-payroll", graph.grants)
+        self.assertIn("g-etl-ledger", graph.grants)
+        etl = by_id["enforcer:owner_can_add_credential:p-ada:p-etl"]
+        self.assertEqual(etl.status, "pending")
+        self.assertEqual(etl.side_effects.get("opens"), ["unowned_principal:p-etl"])
+        self.assertEqual(by_id["enforcer:owner_can_add_credential:p-ada:p-vendor"].status, "retired")
+
+    def _rank(self) -> None:
+        authorize_task(self.ledger, "cartographer:map", full=False, by="Ada Lopez")
+        authorize_task(self.ledger, "assessor:rank", full=False, by="Ada Lopez")
+
     def _ledger(self, name: str) -> Path:
         return Path(self._temporary.name) / f"{name}.jsonl"
 

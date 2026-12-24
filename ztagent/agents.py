@@ -179,7 +179,7 @@ def views(state: LogState) -> tuple[TaskView, ...]:
         score = record.score
         side_effects = record.side_effects
         assumption_note = ""
-        packet = current.get(record.packet_id) if status == "pending" else None
+        packet = current.get(record.packet_id) if status in {"pending", "deferred"} else None
         if packet is not None:
             summary = packet.summary
             action = packet.action
@@ -188,6 +188,18 @@ def views(state: LogState) -> tuple[TaskView, ...]:
             score = packet.score
             side_effects = _side_effect_source(packet)
             assumption_note = _assumption_note(record, packet)
+        elif status == "authorized":
+            snapshot = _approver_snapshot(state, record.id)
+            if snapshot:
+                summary = str(snapshot.get("summary", summary))
+                action = str(snapshot.get("action", action))
+                rollback = str(snapshot.get("rollback", rollback))
+                recommendation = str(snapshot.get("recommendation", recommendation))
+                if "score" in snapshot:
+                    score = _optional_int(snapshot.get("score"))
+                if isinstance(snapshot.get("side_effects"), dict):
+                    side_effects = snapshot["side_effects"]
+                assumption_note = str(snapshot.get("assumption_note", ""))
         items.append(
             TaskView(
                 id=record.id,
@@ -249,7 +261,7 @@ def deny_task(
     sync_ledger(path, graph, clock)
     state = replay(load_events(path))
     record = state.records.get(request_id)
-    if record is None or _status(record, state) != "pending":
+    if record is None or _status(record, state) not in {"pending", "deferred"}:
         message = _decision_error(state, request_id)
         _write_rejection(path, state, actor, request_id, message, clock)
         raise AuthorizationError(message)
@@ -338,7 +350,7 @@ def _authorize_one(
         _write_rejection(path, state, actor, target, message, clock)
         raise AuthorizationError(message)
     record = state.records.get(target)
-    if record is None or _status(record, state) != "pending":
+    if record is None or _status(record, state) not in {"pending", "deferred"}:
         message = _decision_error(state, target)
         _write_rejection(path, state, actor, target, message, clock)
         raise AuthorizationError(message)
@@ -350,17 +362,7 @@ def _authorize_one(
         )
         _write_rejection(path, state, actor, target, message, clock)
         raise AuthorizationError(message)
-    data: dict[str, Any] = {
-        "via": "human",
-        "rule_id": record.rule_id,
-        "recommendation": record.recommendation if current is None else current.disposition.value,
-    }
-    if current is not None:
-        data["score"] = current.score
-        data["assumptions_hold"] = _assumption_note(record, current) == ""
-        if data["assumptions_hold"] is False:
-            data["ranked_score"] = record.score
-            data["ranked_recommendation"] = record.recommendation
+    data = _decision_data(record, current, via="human")
     if reason.strip():
         data["reason"] = reason.strip()
     message = "Authorized this task."
@@ -460,6 +462,7 @@ def _due(
             status == "authorized"
             and record.id not in imagined.granted
             and record.agent in imagined.full_grants
+            and not record.rule_id
         ):
             grant = imagined.full_grants[record.agent]
             events.append(
@@ -500,6 +503,52 @@ def _due(
             raw = (event.data or {}).get("graph")
             if isinstance(raw, dict):
                 estate = graph_from_dict(raw)
+    accepted_state = replay(state.events + events)
+    for record in _ordered_records(accepted_state):
+        if not record.rule_id or record.agent not in accepted_state.full_grants:
+            continue
+        if record.id in accepted_state.granted or record.id in accepted_state.accepted:
+            continue
+        if record.id in accepted_state.denied or record.id in accepted_state.retired:
+            continue
+        if not _deps_ready(record, accepted_state):
+            continue
+        current = None if record.rule_id == "token_theft" else _packet_on_estate(estate, record.packet_id)
+        if record.rule_id != "token_theft" and current is None:
+            continue
+        if current is not None and _opens_finding(current):
+            continue
+        grant = accepted_state.full_grants[record.agent]
+        data = _decision_data(record, current, via="full_task")
+        data["full_grant_event"] = grant.id
+        events.append(
+            _event(
+                cursor,
+                clock,
+                agent=record.agent,
+                kind="authorization_granted",
+                message=f"Covered by the full-task authorization {grant.id} from {grant.actor}.",
+                actor=grant.actor,
+                request_id=record.id,
+                sources=record.sources + (grant.id,),
+                data=data,
+            )
+        )
+        cursor += 1
+        accepted_state = replay(state.events + events)
+        event = _acceptance(
+            cursor,
+            clock,
+            estate,
+            accepted_state,
+            record,
+            read_directory=read_directory,
+        )
+        events.append(event)
+        cursor += 1
+        raw = (event.data or {}).get("graph")
+        if isinstance(raw, dict):
+            estate = graph_from_dict(raw)
     retired = _retire_stale(estate, replay(state.events + events), clock, cursor)
     events.extend(retired)
     return events
@@ -514,12 +563,12 @@ def _missing_suggestions(graph: TrustGraph, state: LogState) -> list[dict[str, A
     specs.extend(_alert_suggestions(state))
     rank_accept = _accept_event(state, RANK_ID)
     if rank_accept is not None and RANK_ID in state.accepted:
-        packets = rank_accept.data.get("packets", []) if rank_accept.data else []
-        for packet in packets:
-            request_id = f"{packet['owner']}:{packet['id']}"
+        source_id = _latest_graph_event(state) or rank_accept.id
+        for packet in assess(graph).packets:
+            request_id = f"{owner_for(packet)}:{packet.id}"
             if request_id in state.records:
                 continue
-            specs.append(_gap_suggestion(packet, rank_accept.id, state))
+            specs.append(_gap_suggestion(_packet_source(packet), source_id, state))
     for record in _ordered_records(state):
         if record.agent == EVIDENCE:
             continue
@@ -755,8 +804,12 @@ def _acceptance(
                         "applied": True,
                         "action": record.action if current is None else current.action,
                         "rollback": record.rollback if current is None else current.rollback,
+                        "summary": record.summary if current is None else current.summary,
                         "rule_id": record.rule_id,
                         "recommendation": record.recommendation if current is None else current.disposition.value,
+                        "score": record.score if current is None else current.score,
+                        "side_effects": record.side_effects if current is None else _side_effect_source(current),
+                        "assumption_note": note,
                         "graph": graph_to_dict(updated),
                         "identity": record.agent,
                         "assumptions_hold": note == "",
@@ -868,8 +921,6 @@ def _retire_stale(
             continue
         if record.packet_id in current:
             continue
-        if _status(record, state) != "pending":
-            continue
         source = _latest_graph_event(state)
         events.append(
             _event(
@@ -912,6 +963,46 @@ def _packet_on_estate(graph: TrustGraph, packet_id: str) -> DecisionPacket | Non
         if packet.id == packet_id:
             return packet
     return None
+
+
+def _opens_finding(packet: DecisionPacket) -> bool:
+    return packet.side_effects is not None and bool(packet.side_effects.opens)
+
+
+def _decision_data(record: TaskRecord, packet: DecisionPacket | None, *, via: str) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "via": via,
+        "rule_id": record.rule_id,
+        "recommendation": record.recommendation if packet is None else packet.disposition.value,
+    }
+    if packet is None:
+        return data
+    note = _assumption_note(record, packet)
+    data.update(
+        {
+            "score": packet.score,
+            "summary": packet.summary,
+            "action": packet.action,
+            "rollback": packet.rollback,
+            "side_effects": _side_effect_source(packet),
+            "assumption_note": note,
+            "assumptions_hold": note == "",
+        }
+    )
+    if note:
+        data["ranked_score"] = record.score
+        data["ranked_recommendation"] = record.recommendation
+    return data
+
+
+def _approver_snapshot(state: LogState, request_id: str) -> dict[str, Any]:
+    grant = state.granted.get(request_id)
+    if grant is not None and grant.data and "score" in grant.data:
+        return grant.data
+    accepted = _accept_event(state, request_id)
+    if accepted is not None and accepted.data and "score" in accepted.data:
+        return accepted.data
+    return {}
 
 
 def _assumption_note(record: TaskRecord, packet: DecisionPacket) -> str:
@@ -1007,8 +1098,39 @@ def _status(record: TaskRecord, state: LogState) -> str:
     if not _deps_ready(record, state):
         return "blocked"
     if record.agent in state.full_grants:
+        if record.rule_id and record.rule_id != "token_theft" and _pending_packet(state, record) is None:
+            return "pending"
+        if _held_by_full_task(record, state):
+            if _safe_sibling_open(record, state):
+                return "deferred"
+            return "pending"
         return "authorized"
     return "pending"
+
+
+def _held_by_full_task(record: TaskRecord, state: LogState) -> bool:
+    if not record.rule_id or record.rule_id == "token_theft":
+        return False
+    packet = _pending_packet(state, record)
+    return packet is not None and _opens_finding(packet)
+
+
+def _safe_sibling_open(record: TaskRecord, state: LogState) -> bool:
+    for other in state.records.values():
+        if other.id == record.id or other.agent != record.agent or not other.rule_id:
+            continue
+        if other.id in state.granted or other.id in state.accepted or other.id in state.denied:
+            continue
+        if other.id in state.retired:
+            continue
+        if not _deps_ready(other, state):
+            continue
+        if other.rule_id == "token_theft":
+            return True
+        packet = _pending_packet(state, other)
+        if packet is not None and not _opens_finding(packet):
+            return True
+    return False
 
 
 def _deps_ready(record: TaskRecord, state: LogState) -> bool:
@@ -1071,6 +1193,11 @@ def _decision_error(state: LogState, request_id: str) -> str:
     if status == "blocked":
         waiting = ", ".join(record.depends_on)
         return f"{request_id} is blocked until {waiting} is recorded in the audit log."
+    if status == "deferred":
+        return (
+            f"{request_id} is held by the full-task authorization. "
+            "It opens a new finding, and other fixes for this agent are still open."
+        )
     return f"{request_id} is not waiting for a decision."
 
 
@@ -1131,7 +1258,7 @@ def render_queue(state: LogState, *, include_closed: bool = False) -> str:
     chosen = [
         item
         for item in views(state)
-        if include_closed or item.status == "pending"
+        if include_closed or item.status in {"pending", "deferred"}
     ]
     lines = [
         "Authorization queue",

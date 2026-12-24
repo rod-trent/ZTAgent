@@ -2,7 +2,7 @@
 
 ZTAgent is five agents that share one trust graph and one audit log. Each agent has one job. It suggests a task only when the log gives it a source, and it waits until a person authorizes that task.
 
-A person authorizes one request at a time. Authorizing an agent's whole task is an option (`--full`), and it covers that agent only. The audit log is the narrative a person reads and the source the agents read when they suggest the next task or cite an earlier decision.
+A person authorizes one request at a time. Authorizing an agent's whole task is an option (`--full`), and it covers that agent only. A full grant applies a fix that opens no new finding. A fix that still opens a finding waits until the other fixes are done, and asks a person if that opening remains. The audit log is the narrative a person reads and the source the agents read when they suggest the next task or cite an earlier decision.
 
 The hosted simulation is at [ztagent.vercel.app](https://ztagent.vercel.app/). The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Thresholds live in `ztagent/policy.py`.
 
@@ -58,7 +58,7 @@ After the map and the ranking are authorized:
 
 1. **Contoso Research Copilot** writing the finance workbook as Ada Lopez. The registrar asks for a workload identity. Authorizing that request does not authorize the same copilot's mailbox task.
 2. **Fabric MCP Gateway**, which received write access to every SharePoint site yesterday.
-3. **Legacy Sync**, an ownerless app with directory write and a 400-day secret. The enforcer recommends rotation because the path is still live. The packet also shows the other side of the fix: making Ada the owner closes the missing-owner finding, lowers the consent and secret scores by the unowned points, and opens a path where she can add a credential and sign in as the app. A confirmed token theft can be contained first. The original ranking stays in the log. The owner task then shows the current estate: watch, and no new credential path. The request to narrow the removed grant is retired.
+3. **Legacy Sync**, an ownerless app with directory write and a 400-day secret. The enforcer recommends rotation because the path is still live. The packet also shows the other side of the fix: making Ada the owner closes the missing-owner finding, lowers the consent and secret scores by the unowned points, and opens a path where she can add a credential and sign in as the app. A confirmed token theft can be contained first. The original ranking stays in the log. The owner task then shows the current estate: watch, and no new credential path. The request to narrow the removed grant is retired. After that owner task is approved, the queue keeps the watch at 44 that the approver saw.
 
 Ada sponsors the research copilot and the MCP gateway. A sponsor answers for the agent and cannot add its credentials. She owns the vendor connector and Nightly ETL, and those ownership edges are ranked as standing paths that do not require her Global Administrator role to be active.
 

@@ -122,8 +122,8 @@ function renderAgents(list) {
 
 function renderQueue(requests) {
   queue.replaceChildren();
-  const pending = requests.filter((item) => item.status === "pending");
-  const decided = requests.filter((item) => item.status !== "pending");
+  const pending = requests.filter((item) => item.status === "pending" || item.status === "deferred");
+  const decided = requests.filter((item) => item.status !== "pending" && item.status !== "deferred");
   if (!pending.length) {
     add(queue, "p", "empty", "No task is waiting.");
   }
@@ -180,6 +180,12 @@ function card(item, compact) {
     const who = item.decided_by ? ` by ${item.decided_by}` : "";
     const via = item.via === "full_task" ? " via full task" : "";
     add(node, "p", "quiet", `${item.status}${who}${via}`);
+    if (item.side_effects && item.side_effects.summary) {
+      add(node, "p", "quiet", `If applied: ${item.side_effects.summary}`);
+    }
+    if (item.assumption_note) {
+      add(node, "p", "quiet", item.assumption_note);
+    }
   }
   return node;
 }

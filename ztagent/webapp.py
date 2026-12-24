@@ -91,7 +91,8 @@ def payload(events, state) -> dict:
     items = []
     counts = {agent: {"pending": 0, "authorized": 0, "denied": 0} for agent in AGENTS}
     for item in views(state):
-        counts[item.agent][item.status] = counts[item.agent].get(item.status, 0) + 1
+        bucket = "pending" if item.status == "deferred" else item.status
+        counts[item.agent][bucket] = counts[item.agent].get(bucket, 0) + 1
         items.append(
             {
                 "id": item.id,
@@ -171,6 +172,11 @@ def _hint(items: list[dict], rank_accepted: bool) -> str:
         return "The cartographer is asking to map Contoso. The other agents wait until that map is in the log."
     if "assessor:rank" in pending:
         return "The map is recorded. The assessor is asking to rank every path and name the agent that owns each gap."
+    if any(item["status"] == "deferred" for item in items):
+        return (
+            "A full-task grant is holding a fix that opens a new path. "
+            "The other fixes for that agent run first, and the held fix is checked again."
+        )
     if any(item["status"] == "pending" and item["agent"] in {"registrar", "enforcer"} for item in items):
         return (
             "The ranking is in the log. Authorize one gap, or authorize the registrar "
