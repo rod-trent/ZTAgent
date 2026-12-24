@@ -68,6 +68,7 @@ class TaskRecord:
     sources: tuple[str, ...]
     impact: str
     side_effects: dict
+    assumption_note: str = ""
 
 
 @dataclass
@@ -76,6 +77,7 @@ class LogState:
     granted: dict[str, AuditEvent] = field(default_factory=dict)
     denied: dict[str, AuditEvent] = field(default_factory=dict)
     accepted: set[str] = field(default_factory=set)
+    retired: set[str] = field(default_factory=set)
     requested: set[str] = field(default_factory=set)
     full_grants: dict[str, AuditEvent] = field(default_factory=dict)
     events: list[AuditEvent] = field(default_factory=list)
@@ -99,6 +101,7 @@ class TaskView:
     packet_id: str
     rule_id: str
     side_effects: dict
+    assumption_note: str
 
 
 def utc_now() -> str:
@@ -137,11 +140,11 @@ def sync_ledger(
     """Append every derived step that the current log and estate now justify."""
 
     events = load_events(path)
-    estate = graph if graph is not None else (latest_graph(events) or contoso())
     mapped = graph is None
     created: list[AuditEvent] = []
     current = events
     for _ in range(12):
+        estate = latest_graph(current) or (graph if graph is not None else contoso())
         state = replay(current)
         batch = _due(estate, state, clock, len(current), read_directory=mapped)
         if not batch:
@@ -156,6 +159,7 @@ def sync_ledger(
 
 def views(state: LogState) -> tuple[TaskView, ...]:
     items: list[TaskView] = []
+    current = _current_packets(state)
     for record in state.records.values():
         status = _status(record, state)
         decision = state.granted.get(record.id) or state.denied.get(record.id)
@@ -168,16 +172,32 @@ def views(state: LogState) -> tuple[TaskView, ...]:
             event.id
             for event in related_decisions(state.events, record.rule_id, exclude_request=record.id)
         ) if record.rule_id else ()
+        summary = record.summary
+        action = record.action
+        rollback = record.rollback
+        recommendation = record.recommendation
+        score = record.score
+        side_effects = record.side_effects
+        assumption_note = ""
+        packet = current.get(record.packet_id) if status == "pending" else None
+        if packet is not None:
+            summary = packet.summary
+            action = packet.action
+            rollback = packet.rollback
+            recommendation = packet.disposition.value
+            score = packet.score
+            side_effects = _side_effect_source(packet)
+            assumption_note = _assumption_note(record, packet)
         items.append(
             TaskView(
                 id=record.id,
                 agent=record.agent,
                 task=record.task,
-                summary=record.summary,
-                action=record.action,
-                rollback=record.rollback,
-                recommendation=record.recommendation,
-                score=record.score,
+                summary=summary,
+                action=action,
+                rollback=rollback,
+                recommendation=recommendation,
+                score=score,
                 status=status,
                 sources=record.sources,
                 related=related,
@@ -185,7 +205,8 @@ def views(state: LogState) -> tuple[TaskView, ...]:
                 via=via,
                 packet_id=record.packet_id,
                 rule_id=record.rule_id,
-                side_effects=record.side_effects,
+                side_effects=side_effects,
+                assumption_note=assumption_note,
             )
         )
     items.sort(key=lambda item: (_agent_order(item.agent), -(item.score or 0), item.id))
@@ -296,6 +317,8 @@ def replay(events: list[AuditEvent]) -> LogState:
             state.full_grants[target] = event
         elif event.kind == "task_accepted":
             state.accepted.add(event.request_id)
+        elif event.kind == "task_retired":
+            state.retired.add(event.request_id)
     return state
 
 
@@ -319,16 +342,32 @@ def _authorize_one(
         message = _decision_error(state, target)
         _write_rejection(path, state, actor, target, message, clock)
         raise AuthorizationError(message)
+    current = _pending_packet(state, record)
+    if record.rule_id and record.rule_id != "token_theft" and current is None and RANK_ID in state.accepted:
+        message = (
+            f"{record.id} is no longer on the mapped estate. "
+            "The original ranking stays in the log."
+        )
+        _write_rejection(path, state, actor, target, message, clock)
+        raise AuthorizationError(message)
     data: dict[str, Any] = {
         "via": "human",
         "rule_id": record.rule_id,
-        "recommendation": record.recommendation,
+        "recommendation": record.recommendation if current is None else current.disposition.value,
     }
+    if current is not None:
+        data["score"] = current.score
+        data["assumptions_hold"] = _assumption_note(record, current) == ""
+        if data["assumptions_hold"] is False:
+            data["ranked_score"] = record.score
+            data["ranked_recommendation"] = record.recommendation
     if reason.strip():
         data["reason"] = reason.strip()
     message = "Authorized this task."
+    if current is not None and _assumption_note(record, current):
+        message = f"Authorized this task. {_assumption_note(record, current)}"
     if reason.strip():
-        message = f"Authorized this task. {reason.strip()}"
+        message = f"{message} {reason.strip()}"
     _append_new(
         path,
         state,
@@ -390,9 +429,12 @@ def _due(
     *,
     read_directory: bool = False,
 ) -> list[AuditEvent]:
-    specs = _missing_suggestions(graph, state)
     events: list[AuditEvent] = []
     cursor = existing
+    retired = _retire_stale(graph, state, clock, cursor)
+    events.extend(retired)
+    cursor += len(retired)
+    specs = _missing_suggestions(graph, replay(state.events + events))
     for spec in specs:
         events.append(_event(cursor, clock, **spec))
         cursor += 1
@@ -458,6 +500,8 @@ def _due(
             raw = (event.data or {}).get("graph")
             if isinstance(raw, dict):
                 estate = graph_from_dict(raw)
+    retired = _retire_stale(estate, replay(state.events + events), clock, cursor)
+    events.extend(retired)
     return events
 
 
@@ -650,33 +694,74 @@ def _acceptance(
         data["packets"] = packets
         data["graph"] = graph_to_dict(graph)
     elif record.rule_id:
-        packet = _stored_packet(state, record.packet_id)
         source = _map_source(state)
-        principal_id = str((packet or {}).get("principal_id") or record.packet_id or "")
-        try:
-            updated, detail = apply_authorized(
-                graph,
-                agent=record.agent,
-                rule_id=record.rule_id,
-                packet=packet,
-                principal_id=principal_id,
-                authorized=record.id in state.granted,
-                source=source,
+        current = None if record.rule_id == "token_theft" else _packet_on_estate(graph, record.packet_id)
+        if record.rule_id != "token_theft" and current is None:
+            message = (
+                f"Accepted {record.id}. The finding is no longer on the mapped estate. "
+                "The change was not applied. The original ranking stays in the log."
             )
-        except (WriteBackError, ConnectorError) as exc:
-            raise AuthorizationError(str(exc)) from exc
-        message = f"Accepted {record.id}. {detail}"
-        data.update(
-            {
-                "applied": True,
-                "action": record.action,
-                "rollback": record.rollback,
-                "rule_id": record.rule_id,
-                "recommendation": record.recommendation,
-                "graph": graph_to_dict(updated),
-                "identity": record.agent,
-            }
-        )
+            data.update(
+                {
+                    "applied": False,
+                    "action": record.action,
+                    "rollback": record.rollback,
+                    "rule_id": record.rule_id,
+                    "recommendation": record.recommendation,
+                    "graph": graph_to_dict(graph),
+                    "identity": record.agent,
+                    "assumptions_hold": False,
+                }
+            )
+        else:
+            packet = _stored_packet(state, record.packet_id) if current is None else _packet_source(current)
+            principal_id = str((packet or {}).get("principal_id") or record.packet_id or "")
+            try:
+                updated, detail = apply_authorized(
+                    graph,
+                    agent=record.agent,
+                    rule_id=record.rule_id,
+                    packet=packet,
+                    principal_id=principal_id,
+                    authorized=record.id in state.granted,
+                    source=source,
+                )
+            except KeyError:
+                message = (
+                    f"Accepted {record.id}. The finding is no longer on the mapped estate. "
+                    "The change was not applied. The original ranking stays in the log."
+                )
+                data.update(
+                    {
+                        "applied": False,
+                        "action": record.action,
+                        "rollback": record.rollback,
+                        "rule_id": record.rule_id,
+                        "recommendation": record.recommendation,
+                        "graph": graph_to_dict(graph),
+                        "identity": record.agent,
+                        "assumptions_hold": False,
+                    }
+                )
+            except (WriteBackError, ConnectorError) as exc:
+                raise AuthorizationError(str(exc)) from exc
+            else:
+                note = "" if current is None else _assumption_note(record, current)
+                message = f"Accepted {record.id}. {detail}"
+                if note:
+                    message = f"{message} {note}"
+                data.update(
+                    {
+                        "applied": True,
+                        "action": record.action if current is None else current.action,
+                        "rollback": record.rollback if current is None else current.rollback,
+                        "rule_id": record.rule_id,
+                        "recommendation": record.recommendation if current is None else current.disposition.value,
+                        "graph": graph_to_dict(updated),
+                        "identity": record.agent,
+                        "assumptions_hold": note == "",
+                    }
+                )
     else:
         message = f"Accepted {record.id}. The tenant was not changed."
         data.update(
@@ -764,6 +849,95 @@ def _alert_suggestions(state: LogState) -> list[dict[str, Any]]:
     return specs
 
 
+def _retire_stale(
+    graph: TrustGraph,
+    state: LogState,
+    clock: Clock,
+    cursor: int,
+) -> list[AuditEvent]:
+    if RANK_ID not in state.accepted:
+        return []
+    current = {packet.id for packet in assess(graph).packets}
+    events: list[AuditEvent] = []
+    for record in _ordered_records(state):
+        if record.id in state.retired or record.id in state.accepted or record.id in state.denied:
+            continue
+        if record.id in state.granted:
+            continue
+        if not record.rule_id or record.rule_id == "token_theft" or not record.packet_id:
+            continue
+        if record.packet_id in current:
+            continue
+        if _status(record, state) != "pending":
+            continue
+        source = _latest_graph_event(state)
+        events.append(
+            _event(
+                cursor + len(events),
+                clock,
+                agent=record.agent,
+                kind="task_retired",
+                message=(
+                    f"Retired {record.id}. The finding is no longer on the mapped estate. "
+                    "The original ranking stays in the log."
+                ),
+                actor=record.agent,
+                request_id=record.id,
+                sources=() if source is None else (source,),
+                data={"packet_id": record.packet_id, "rule_id": record.rule_id},
+            )
+        )
+    return events
+
+
+def _current_packets(state: LogState) -> dict[str, DecisionPacket]:
+    if RANK_ID not in state.accepted:
+        return {}
+    graph = latest_graph(state.events)
+    if graph is None:
+        return {}
+    return {packet.id: packet for packet in assess(graph).packets}
+
+
+def _pending_packet(state: LogState, record: TaskRecord) -> DecisionPacket | None:
+    if not record.packet_id or record.rule_id == "token_theft":
+        return None
+    return _current_packets(state).get(record.packet_id)
+
+
+def _packet_on_estate(graph: TrustGraph, packet_id: str) -> DecisionPacket | None:
+    if not packet_id:
+        return None
+    for packet in assess(graph).packets:
+        if packet.id == packet_id:
+            return packet
+    return None
+
+
+def _assumption_note(record: TaskRecord, packet: DecisionPacket) -> str:
+    current_summary = "" if packet.side_effects is None else packet.side_effects.summary
+    ranked_summary = str(record.side_effects.get("summary", ""))
+    if (
+        record.score == packet.score
+        and record.recommendation == packet.disposition.value
+        and ranked_summary == current_summary
+    ):
+        return ""
+    ranked_score = "none" if record.score is None else str(record.score)
+    return (
+        f"The ranking recorded {record.recommendation} at {ranked_score}. "
+        f"The mapped estate now supports {packet.disposition.value} at {packet.score}."
+    )
+
+
+def _latest_graph_event(state: LogState) -> str | None:
+    for event in reversed(state.events):
+        data = event.data or {}
+        if isinstance(data.get("graph"), dict):
+            return event.id
+    return None
+
+
 def _stored_packet(state: LogState, packet_id: str) -> dict[str, Any] | None:
     for event in reversed(state.events):
         if event.kind != "task_accepted" or event.request_id != RANK_ID:
@@ -828,6 +1002,8 @@ def _status(record: TaskRecord, state: LogState) -> str:
         return "denied"
     if record.id in state.granted or record.id in state.accepted:
         return "authorized"
+    if record.id in state.retired:
+        return "retired"
     if not _deps_ready(record, state):
         return "blocked"
     if record.agent in state.full_grants:
@@ -887,6 +1063,11 @@ def _decision_error(state: LogState, request_id: str) -> str:
         return f"{request_id} is already authorized."
     if status == "denied":
         return f"{request_id} is already denied."
+    if status == "retired":
+        return (
+            f"{request_id} is no longer on the mapped estate. "
+            "The original ranking stays in the log."
+        )
     if status == "blocked":
         waiting = ", ".join(record.depends_on)
         return f"{request_id} is blocked until {waiting} is recorded in the audit log."
@@ -980,6 +1161,11 @@ def render_queue(state: LogState, *, include_closed: bool = False) -> str:
             lines.append(f"    Sources: {', '.join(item.sources)}")
         if item.related:
             lines.append(f"    Earlier decisions on {item.rule_id}: {', '.join(item.related)}")
+        summary = item.side_effects.get("summary") if item.side_effects else ""
+        if summary:
+            lines.append(f"    If applied: {summary}")
+        if item.assumption_note:
+            lines.append(f"    {item.assumption_note}")
         if item.decided_by:
             lines.append(f"    Decided by: {item.decided_by}")
         lines.append("")

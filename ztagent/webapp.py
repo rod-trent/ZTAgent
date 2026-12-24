@@ -109,6 +109,7 @@ def payload(events, state) -> dict:
                 "via": item.via,
                 "impact": _impact(state, item.id),
                 "side_effects": item.side_effects,
+                "assumption_note": item.assumption_note,
             }
         )
     map_data = _accepted_data(events, MAP_ID)

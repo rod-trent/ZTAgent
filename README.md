@@ -58,7 +58,7 @@ After the map and the ranking are authorized:
 
 1. **Contoso Research Copilot** writing the finance workbook as Ada Lopez. The registrar asks for a workload identity. Authorizing that request does not authorize the same copilot's mailbox task.
 2. **Fabric MCP Gateway**, which received write access to every SharePoint site yesterday.
-3. **Legacy Sync**, an ownerless app with directory write and a 400-day secret. The enforcer recommends rotation because the path is still live. The packet also shows the other side of the fix: making Ada the owner closes the missing-owner finding, lowers the consent and secret scores by the unowned points, and opens a path where she can add a credential and sign in as the app.
+3. **Legacy Sync**, an ownerless app with directory write and a 400-day secret. The enforcer recommends rotation because the path is still live. The packet also shows the other side of the fix: making Ada the owner closes the missing-owner finding, lowers the consent and secret scores by the unowned points, and opens a path where she can add a credential and sign in as the app. A confirmed token theft can be contained first. The original ranking stays in the log. The owner task then shows the current estate: watch, and no new credential path. The request to narrow the removed grant is retired.
 
 Ada sponsors the research copilot and the MCP gateway. A sponsor answers for the agent and cannot add its credentials. She owns the vendor connector and Nightly ETL, and those ownership edges are ranked as standing paths that do not require her Global Administrator role to be active.
 

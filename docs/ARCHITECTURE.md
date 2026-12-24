@@ -70,6 +70,8 @@ Every packet carries:
 
 The side-effect view is a simulation. The engine clones the graph, applies the proposed fix, and ranks again. Assigning Ada as owner of Legacy Sync closes the missing-owner finding, drops the unowned points on the consent and the secret, and opens the path where Ada can add a credential and use the app's directory write. Assigning Ada as sponsor of an AI agent closes the missing-sponsor finding and opens no credential path.
 
+The ranking stays in the log. A pending gap is checked again against the mapped estate as it is now. The queue shows the current score, recommendation, and side effects. If those no longer match the ranking, the task says what the ranking recorded. A finding that is gone is retired, and authorizing it does not change the estate.
+
 Rollback undoes the recommended action. It does not quietly substitute a stricter end state. Restoring a standing role restores the standing role.
 
 Clear paths are grants whose principal and grant produced no packet. In the demo that set is Ada's just-in-time Global Administrator and Ada's wiki read. Nightly ETL's own grant is narrow, and the separate finding is that Ada owns the app and can add a credential.
@@ -96,7 +98,7 @@ python -m ztagent audit --json --agent assessor --after evt-0004
 
 The cartographer reads the directory only after the map is authorized. The default source is the Contoso fixture. Microsoft Graph is read when `ZT_GRAPH_TENANT`, `ZT_GRAPH_CLIENT_ID`, and `ZT_GRAPH_CLIENT_SECRET` are set. Attestation and sensitivity labels are applied to that map. A confirmed alert is written as its own event, and the enforcer suggests from that event.
 
-An accepted gap sets `applied` to true after the owning agent applies the authorized change. A full-task grant covers later tasks of that agent, and each of those tasks is applied the same way. The write names the agent's workload identity. Each identity has a sponsor, a narrow scope, and no standing administrator role.
+An accepted gap sets `applied` to true after the owning agent applies the authorized change. The change applied is the finding on the current estate. A full-task grant covers later tasks of that agent, and each of those tasks is applied the same way. The write names the agent's workload identity. Each identity has a sponsor, a narrow scope, and no standing administrator role. If the finding closed after the ranking, the task is retired and `applied` stays false.
 
 ## This slice
 

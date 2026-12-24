@@ -161,6 +161,9 @@ function card(item, compact) {
     if (item.side_effects && item.side_effects.summary) {
       add(node, "p", "quiet", `If applied: ${item.side_effects.summary}`);
     }
+    if (item.assumption_note) {
+      add(node, "p", "quiet", item.assumption_note);
+    }
     const actions = add(node, "div", "actions");
     const authorize = add(actions, "button", "primary", "Authorize this task");
     authorize.type = "button";
