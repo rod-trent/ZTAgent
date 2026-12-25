@@ -42,7 +42,7 @@ The connector sets `AccessException.expired`. The engine does not parse the expi
 
 Broad means a permission in the mail, file, site, and directory set in `policy.py`, or any permission ending in `.All`. `Mail.Read` is broad because an agent can copy the mailbox. `Files.Read.Selected` is not. Privileged directory roles are a separate list. Just-in-time assignment of those roles produces no standing-role packet. Ada Lopez and Chris Berg in the demo hold the same Global Administrator role. Only the standing assignment produces a packet.
 
-Ownership is an edge in both directions. The cartographer records who owns or sponsors each non-human. The assessor also ranks what a person can reach through an app they own: an owner can add a credential and sign in as that app, without activating a directory role. A sponsor edge does not create that path.
+Ownership is an edge in both directions. The cartographer records who owns or sponsors each non-human. The assessor also ranks what a person can reach through an app they own: an owner of a service principal can add a credential and sign in as that app, without activating a directory role. A sponsor edge does not create that path. A managed identity service principal cannot be modified directly, and Azure manages its credentials. An owner cannot add a secret to it. When the map records the Azure resource that runs the identity, the assessor ranks a person who has standing write on that resource, because that write lets the person use the identity.
 
 ## Score
 
@@ -70,17 +70,17 @@ Every packet carries:
 
 The side-effect view is a simulation. The engine clones the graph, applies the proposed fix, and ranks again. Assigning Ada as owner of Legacy Sync closes the missing-owner finding, drops the unowned points on the consent and the secret, and opens the path where Ada can add a credential and use the app's directory write. Assigning Ada as sponsor of an AI agent closes the missing-sponsor finding and opens no credential path.
 
-The ranking stays in the log. A pending gap is checked again against the mapped estate as it is now. The queue shows the current score, recommendation, and side effects. If those no longer match the ranking, the task says what the ranking recorded. A finding that is gone is retired, and authorizing it does not change the estate. A decided gap keeps the score, recommendation, and side effects the approver saw. If a fix opens a finding that the ranking did not contain, the owning agent suggests a task for it.
+The ranking stays in the log. A pending gap is checked again against the mapped estate as it is now. The queue shows the current score, recommendation, and side effects. If those no longer match the ranking, the task says what the ranking recorded. A finding that is gone is retired, and authorizing it does not change the estate. A decided gap keeps the score, recommendation, and side effects the approver saw. If a fix opens a finding that the ranking did not contain, the owning agent suggests a task for it. If a finding returns after its task was accepted, the owning agent opens a new request, cites the earlier decision, and leaves that decision in the log. `ztagent assess` follows the current occurrence, so the returned finding stays pending until a person decides it again. The new request can be authorized, including a second removal of the same owner. A full-task grant covers the first occurrence. A path that comes back is a new decision.
 
 Rollback undoes the recommended action. It does not quietly substitute a stricter end state. Restoring a standing role restores the standing role.
 
-Clear paths are grants whose principal and grant produced no packet. In the demo that set is Ada's just-in-time Global Administrator and Ada's wiki read. Nightly ETL's own grant is narrow, and the separate finding is that Ada owns the app and can add a credential.
+Clear paths are grants whose principal and grant produced no packet. In the demo that set is Ada's just-in-time Global Administrator and Ada's wiki read. Nightly ETL's own grant is narrow, and the separate finding is that Ada has standing write on the Azure resource that runs the managed identity.
 
 ## Graph
 
 Connectors construct `Principal`, `Resource`, and `Grant`. They do not reimplement rules.
 
-A principal is a human, guest, service principal, workload, AI agent, or device. Ownership, strong authentication, attestation, human delegation, secret age, and last use sit on the principal because those facts follow the identity across grants.
+A principal is a human, guest, service principal, workload, AI agent, or device. Ownership, strong authentication, attestation, human delegation, secret age, last use, and the Azure resource that hosts a managed identity sit on the principal because those facts follow the identity across grants.
 
 A resource is an app, a data store, a directory role, or a tool, with a sensitivity. Sensitivity is an input. A later data connector can set it from labels. The demo sets it by hand.
 

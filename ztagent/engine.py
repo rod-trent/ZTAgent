@@ -19,7 +19,7 @@ from ztagent.models import (
 )
 from ztagent.policy import is_privileged
 from ztagent.rules import evaluate
-from ztagent.score import score_owner_credential, score_path
+from ztagent.score import score_managed_identity_use, score_owner_credential, score_path
 from ztagent.sideeffects import side_effects
 
 MODE = "read-only"
@@ -44,6 +44,8 @@ def assess(graph: TrustGraph) -> Assessment:
     flagged_principals = {
         packet.evidence.get("owned_id", packet.principal_id)
         if packet.rule_id == "owner_can_add_credential"
+        else packet.evidence.get("identity_id", packet.principal_id)
+        if packet.rule_id == "managed_identity_use"
         else packet.principal_id
         for packet in packets
     }
@@ -115,6 +117,13 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
         resource = hit.resource if hit.resource is not None else graph.resource(grant.resource_id)
         scored = score_owner_credential(hit.principal, owned, grant, resource)
         subject = f"{hit.principal.id}:{owned.id}"
+    elif hit.rule_id == "managed_identity_use":
+        identity = graph.principal(hit.evidence["identity_id"])
+        data_grant = graph.grants[hit.evidence["data_grant_id"]]
+        host_grant = _require_grant(hit)
+        resource = hit.resource if hit.resource is not None else graph.resource(data_grant.resource_id)
+        scored = score_managed_identity_use(hit.principal, identity, data_grant, resource, host_grant)
+        subject = f"{hit.principal.id}:{identity.id}"
     else:
         scored = score_path(hit.principal, hit.grant, hit.resource, hit.rule_id)
         subject = hit.principal.id if hit.scope == "principal" else _require_grant(hit).id
@@ -126,7 +135,7 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
         factors=scored.factors,
         ai_reachable=(
             True
-            if hit.rule_id == "owner_can_add_credential"
+            if hit.rule_id in {"owner_can_add_credential", "managed_identity_use"}
             else ai_reachable(hit.principal, hit.grant, hit.resource)
         ),
         title=hit.title,

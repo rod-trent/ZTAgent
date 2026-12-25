@@ -42,6 +42,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 secret_age_days=item.get("secret_age_days"),
                 last_used_days=item.get("last_used_days"),
                 created_days_ago=int(item.get("created_days_ago", 0)),
+                host_resource_id=item.get("host_resource_id"),
             )
         )
     for item in raw.get("resources", []):
@@ -101,6 +102,7 @@ def _principal(item: Principal) -> dict[str, Any]:
         "secret_age_days": item.secret_age_days,
         "last_used_days": item.last_used_days,
         "created_days_ago": item.created_days_ago,
+        "host_resource_id": item.host_resource_id,
     }
 
 

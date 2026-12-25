@@ -107,6 +107,7 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         credential = _owner_can_add_credential(graph, principal)
         if credential is not None:
             hits.append(credential)
+        hits.extend(_managed_identity_use(graph, principal))
     return hits
 
 
@@ -593,6 +594,10 @@ def _unowned_principal(graph: TrustGraph, principal: Principal) -> RuleHit | Non
 
 
 def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> RuleHit | None:
+    # A managed identity service principal cannot be modified directly.
+    # Azure manages its credentials. An owner cannot add a secret to it.
+    if principal.kind == PrincipalKind.WORKLOAD:
+        return None
     if principal.kind not in CREDENTIAL_KINDS or principal.owner_id is None:
         return None
     owner = graph.principals.get(principal.owner_id)
@@ -649,3 +654,71 @@ def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> RuleHi
         resource=resource,
         evidence=evidence,
     )
+
+
+def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHit]:
+    """Rank who can use a managed identity through the Azure resource that runs it."""
+
+    if identity.kind != PrincipalKind.WORKLOAD or not identity.host_resource_id:
+        return []
+    host = graph.resources.get(identity.host_resource_id)
+    if host is None:
+        return []
+    data_grant = credential_grant(graph, identity)
+    if data_grant is None:
+        return []
+    data_resource = graph.resource(data_grant.resource_id)
+    capable = (
+        is_broad(data_grant.permission)
+        or is_privileged(data_grant.permission)
+        or data_resource.sensitivity in SENSITIVE
+    )
+    disposition = Disposition.APPROVE if capable else Disposition.WATCH
+    hits: list[RuleHit] = []
+    for grant in graph.grants.values():
+        if grant.resource_id != host.id or not grant.standing:
+            continue
+        person = graph.principals.get(grant.principal_id)
+        if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
+            continue
+        evidence = {
+            "person_id": person.id,
+            "identity_id": identity.id,
+            "identity_name": identity.name,
+            "host_resource_id": host.id,
+            "host_grant_id": grant.id,
+            "data_grant_id": data_grant.id,
+            "data_permission": data_grant.permission,
+        }
+        if not capable:
+            evidence["watch_because"] = "narrow_managed_identity_access"
+        hits.append(
+            _hit(
+                rule_id="managed_identity_use",
+                scope="principal",
+                disposition=disposition,
+                title="Person can use a managed identity through its Azure resource",
+                summary=(
+                    f"{person.name} has standing {grant.permission} on {host.name}. "
+                    f"That lets {person.name} use {identity.name}, a managed identity. "
+                    f"Azure manages the identity's credentials, and an owner cannot add a secret to it. "
+                    f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
+                ),
+                action=(
+                    f"Remove {person.name}'s standing {grant.permission} on {host.name}, "
+                    f"or require approval before that Azure resource can use {identity.name}."
+                ),
+                impact=(
+                    f"{person.name} -> {host.name} -> {identity.name} -> {data_resource.name} "
+                    f"({data_resource.sensitivity.value}) via {data_grant.permission}"
+                ),
+                rollback=(
+                    f"Restore standing {grant.permission} on {host.name} for {person.name}."
+                ),
+                principal=person,
+                grant=grant,
+                resource=data_resource,
+                evidence=evidence,
+            )
+        )
+    return hits

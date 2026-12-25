@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -13,10 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ztagent.agents import AuthorizationError, authorize_task, sync_ledger, views
-from ztagent.auditlog import append_events, load_events
+from dataclasses import replace
+
+from ztagent.agents import AuthorizationError, authorize_task, packet_authorization, sync_ledger, views
+from ztagent.auditlog import AuditEvent, append_events, load_events
 from ztagent.cli import main
-from ztagent.estate import latest_graph
+from ztagent.estate import graph_to_dict, latest_graph
 
 
 OWNER = "enforcer:unowned_principal:p-legacy"
@@ -201,10 +204,94 @@ class StaleRankingTests(unittest.TestCase):
         self.assertEqual(graph.principal("p-etl").owner_id, "p-ada")
         self.assertNotIn("g-vendor-payroll", graph.grants)
         self.assertIn("g-etl-ledger", graph.grants)
-        etl = by_id["enforcer:owner_can_add_credential:p-ada:p-etl"]
-        self.assertEqual(etl.status, "pending")
-        self.assertEqual(etl.side_effects.get("opens"), ["unowned_principal:p-etl"])
+        self.assertFalse(graph.grants["g-ada-etl-host"].standing)
+        etl = by_id["enforcer:managed_identity_use:p-ada:p-etl"]
+        self.assertEqual(etl.status, "authorized")
+        self.assertEqual(etl.side_effects.get("opens"), [])
         self.assertEqual(by_id["enforcer:owner_can_add_credential:p-ada:p-vendor"].status, "retired")
+
+    def test_a_returned_payroll_owner_path_opens_a_new_request(self) -> None:
+        first = "enforcer:owner_can_add_credential:p-ada:p-vendor"
+        second = "enforcer:owner_can_add_credential:p-ada:p-vendor~2"
+        self._rank()
+        authorize_task(self.ledger, first, full=False, by="Ada Lopez")
+        events, state = sync_ledger(self.ledger)
+        self.assertEqual({item.id: item.status for item in views(state)}[first], "authorized")
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertIsNone(graph.principal("p-vendor").owner_id)
+
+        vendor = graph.principal("p-vendor")
+        graph.principals[vendor.id] = replace(vendor, owner_id="p-ada")
+        append_events(
+            self.ledger,
+            [
+                AuditEvent(
+                    id=f"evt-{len(events) + 1:04d}",
+                    at=events[-1].at,
+                    agent="cartographer",
+                    kind="estate_noted",
+                    message="The mapped estate shows Ada Lopez as owner of Vendor Payroll Connector again.",
+                    actor="cartographer",
+                    data={"graph": graph_to_dict(graph)},
+                )
+            ],
+        )
+        events, state = sync_ledger(self.ledger)
+        by_id = {item.id: item for item in views(state)}
+        self.assertEqual(by_id[first].status, "authorized")
+        self.assertEqual(by_id[first].score, 99)
+        returned = by_id[second]
+        self.assertEqual(returned.status, "pending")
+        self.assertEqual(returned.score, 99)
+        self.assertTrue(returned.sources)
+        suggested = next(
+            event
+            for event in events
+            if event.kind == "task_suggested" and event.request_id == second
+        )
+        self.assertIn("returned after", suggested.message)
+        self.assertIn(first, suggested.message)
+        earlier = next(
+            event
+            for event in events
+            if event.kind == "authorization_granted" and event.request_id == first
+        )
+        self.assertIn(earlier.id, suggested.sources)
+        current = packet_authorization(state)["owner_can_add_credential:p-ada:p-vendor"]
+        self.assertEqual(current.id, second)
+        self.assertEqual(current.status, "pending")
+
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = main(["--ledger", str(self.ledger), "assess", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout.getvalue())
+        packet = next(
+            item
+            for item in payload["packets"]
+            if item["id"] == "owner_can_add_credential:p-ada:p-vendor"
+        )
+        self.assertEqual(packet["score"], 99)
+        self.assertEqual(packet["authorization"], "pending")
+        self.assertEqual(packet["request_id"], second)
+
+        with self.assertRaises(AuthorizationError) as caught:
+            authorize_task(self.ledger, first, full=False, by="Ada Lopez")
+        self.assertIn("already authorized", str(caught.exception))
+
+        authorize_task(self.ledger, second, full=False, by="Ada Lopez")
+        events, state = sync_ledger(self.ledger)
+        self.assertEqual({item.id: item.status for item in views(state)}[second], "authorized")
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertIsNone(graph.principal("p-vendor").owner_id)
+        accepted = next(
+            event
+            for event in events
+            if event.kind == "task_accepted" and event.request_id == second
+        )
+        self.assertTrue(accepted.data["applied"])
 
     def _rank(self) -> None:
         authorize_task(self.ledger, "cartographer:map", full=False, by="Ada Lopez")

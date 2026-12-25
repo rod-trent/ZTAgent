@@ -69,6 +69,7 @@ class TaskRecord:
     impact: str
     side_effects: dict
     assumption_note: str = ""
+    occurrence: int = 1
 
 
 @dataclass
@@ -287,13 +288,29 @@ def deny_task(
 
 
 def packet_authorization(state: LogState) -> dict[str, TaskView]:
-    """Map a ranked packet id to the agent request that owns it."""
+    """Map a ranked packet id to the request for its current occurrence."""
 
     found: dict[str, TaskView] = {}
+    records = state.records
     for item in views(state):
-        if item.packet_id:
+        if not item.packet_id:
+            continue
+        current = found.get(item.packet_id)
+        if current is None or _occurrence_precedes(current, item, records):
             found[item.packet_id] = item
     return found
+
+
+def _occurrence_precedes(earlier: TaskView, later: TaskView, records: dict[str, TaskRecord]) -> bool:
+    """True when later is the occurrence assess should show for this packet."""
+
+    earlier_open = earlier.status in {"pending", "deferred", "blocked"}
+    later_open = later.status in {"pending", "deferred", "blocked"}
+    if later_open != earlier_open:
+        return later_open
+    earlier_n = records[earlier.id].occurrence if earlier.id in records else 1
+    later_n = records[later.id].occurrence if later.id in records else 1
+    return later_n >= earlier_n
 
 
 def replay(events: list[AuditEvent]) -> LogState:
@@ -317,6 +334,7 @@ def replay(events: list[AuditEvent]) -> LogState:
                 sources=event.sources,
                 impact=str(data.get("impact", "")),
                 side_effects=data.get("side_effects") if isinstance(data.get("side_effects"), dict) else {},
+                occurrence=int(data.get("occurrence", 1) or 1),
             )
         elif event.kind == "authorization_requested":
             state.requested.add(event.request_id)
@@ -507,6 +525,8 @@ def _due(
     for record in _ordered_records(accepted_state):
         if not record.rule_id or record.agent not in accepted_state.full_grants:
             continue
+        if record.occurrence > 1:
+            continue
         if record.id in accepted_state.granted or record.id in accepted_state.accepted:
             continue
         if record.id in accepted_state.denied or record.id in accepted_state.retired:
@@ -565,10 +585,19 @@ def _missing_suggestions(graph: TrustGraph, state: LogState) -> list[dict[str, A
     if rank_accept is not None and RANK_ID in state.accepted:
         source_id = _latest_graph_event(state) or rank_accept.id
         for packet in assess(graph).packets:
-            request_id = f"{owner_for(packet)}:{packet.id}"
-            if request_id in state.records:
+            if _open_occurrence(state, packet.id):
                 continue
-            specs.append(_gap_suggestion(_packet_source(packet), source_id, state))
+            owner = owner_for(packet)
+            request_id, occurrence = _next_gap_request(owner, packet.id, state)
+            specs.append(
+                _gap_suggestion(
+                    _packet_source(packet),
+                    source_id,
+                    state,
+                    request_id,
+                    occurrence,
+                )
+            )
     for record in _ordered_records(state):
         if record.agent == EVIDENCE:
             continue
@@ -624,23 +653,37 @@ def _rank_suggestion(state: LogState) -> dict[str, Any]:
     )
 
 
-def _gap_suggestion(packet: dict[str, Any], rank_event_id: str, state: LogState) -> dict[str, Any]:
+def _gap_suggestion(
+    packet: dict[str, Any],
+    rank_event_id: str,
+    state: LogState,
+    request_id: str,
+    occurrence: int,
+) -> dict[str, Any]:
     rule_id = str(packet["rule_id"])
     prior = related_decisions(state.events, rule_id)
-    sources = (rank_event_id, *(event.id for event in prior))
+    earlier = _earlier_occurrence(state, str(packet["id"]))
+    earlier_event = _occurrence_decision(state, earlier) if earlier is not None else None
+    source_ids = [rank_event_id, *(event.id for event in prior)]
+    if earlier_event is not None and earlier_event.id not in source_ids:
+        source_ids.append(earlier_event.id)
     prior_note = ""
     if prior:
         cited = ", ".join(f"{event.id} {event.kind}" for event in prior)
         prior_note = f" Earlier decisions on {rule_id}: {cited}."
+    if earlier is not None:
+        prior_note += (
+            f" This finding returned after {earlier.id} was decided. "
+            "The earlier decision stays in the log."
+        )
     owner = str(packet["owner"])
-    request_id = f"{owner}:{packet['id']}"
     return dict(
         agent=owner,
         kind="task_suggested",
         message=f"Suggest {packet['title']}.{prior_note}",
         actor=owner,
         request_id=request_id,
-        sources=sources,
+        sources=tuple(source_ids),
         data={
             "task": AGENT_TASK[owner],
             "summary": packet["summary"],
@@ -654,8 +697,51 @@ def _gap_suggestion(packet: dict[str, Any], rank_event_id: str, state: LogState)
             "packet_id": packet["id"],
             "rule_id": rule_id,
             "side_effects": packet.get("side_effects") or {},
+            "occurrence": occurrence,
         },
     )
+
+
+def _open_occurrence(state: LogState, packet_id: str) -> bool:
+    """True when this packet already has a request that is still waiting or denied."""
+
+    for record in state.records.values():
+        if record.packet_id != packet_id:
+            continue
+        if record.id in state.accepted or record.id in state.retired:
+            continue
+        return True
+    return False
+
+
+def _next_gap_request(owner: str, packet_id: str, state: LogState) -> tuple[str, int]:
+    base = f"{owner}:{packet_id}"
+    if base not in state.records:
+        return base, 1
+    occurrence = 2
+    while f"{base}~{occurrence}" in state.records:
+        occurrence += 1
+    return f"{base}~{occurrence}", occurrence
+
+
+def _earlier_occurrence(state: LogState, packet_id: str) -> TaskRecord | None:
+    found: TaskRecord | None = None
+    for record in state.records.values():
+        if record.packet_id != packet_id:
+            continue
+        if found is None or record.occurrence >= found.occurrence:
+            found = record
+    return found
+
+
+def _occurrence_decision(state: LogState, record: TaskRecord) -> AuditEvent | None:
+    decided = state.granted.get(record.id) or state.denied.get(record.id)
+    if decided is not None:
+        return decided
+    for event in reversed(state.events):
+        if event.request_id == record.id and event.kind in {"task_accepted", "task_retired"}:
+            return event
+    return None
 
 
 def _evidence_suggestion(record: TaskRecord, state: LogState) -> dict[str, Any]:
@@ -1097,7 +1183,7 @@ def _status(record: TaskRecord, state: LogState) -> str:
         return "retired"
     if not _deps_ready(record, state):
         return "blocked"
-    if record.agent in state.full_grants:
+    if record.agent in state.full_grants and record.occurrence == 1:
         if record.rule_id and record.rule_id != "token_theft" and _pending_packet(state, record) is None:
             return "pending"
         if _held_by_full_task(record, state):

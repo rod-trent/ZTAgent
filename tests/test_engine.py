@@ -45,7 +45,7 @@ DEMO_ORDER = [
     "standing_privileged_role:g-chris-ga",
     "unattested_sensitive_access:g-guest-payroll",
     "unowned_principal:p-pilot",
-    "owner_can_add_credential:p-ada:p-etl",
+    "managed_identity_use:p-ada:p-etl",
 ]
 
 DEMO_DISPOSITIONS = {
@@ -63,7 +63,7 @@ DEMO_DISPOSITIONS = {
     "standing_privileged_role:g-chris-ga": "auto",
     "unattested_sensitive_access:g-guest-payroll": "approve",
     "unowned_principal:p-pilot": "watch",
-    "owner_can_add_credential:p-ada:p-etl": "watch",
+    "managed_identity_use:p-ada:p-etl": "watch",
 }
 
 
@@ -183,6 +183,18 @@ class CharterTests(unittest.TestCase):
         self.assertIn("sponsor", pilot.action)
         self.assertEqual(pilot.side_effects.opens, ())
         self.assertIn("unowned_principal:p-pilot", pilot.side_effects.closes)
+
+    def test_managed_identity_is_ranked_by_the_azure_resource(self) -> None:
+        packets = {item.id: item for item in assess(contoso()).packets}
+        self.assertNotIn("owner_can_add_credential:p-ada:p-etl", packets)
+        packet = packets["managed_identity_use:p-ada:p-etl"]
+        self.assertEqual(packet.disposition, Disposition.WATCH)
+        self.assertEqual(packet.score, 56)
+        self.assertIn("managed identity", packet.summary)
+        self.assertIn("cannot add a secret", packet.summary)
+        self.assertIn("Azure resource", packet.action)
+        self.assertNotIn("add a secret", packet.action)
+        self.assertTrue(packet.ai_reachable)
 
     def test_owner_credential_path_does_not_need_an_active_role(self) -> None:
         packet = next(

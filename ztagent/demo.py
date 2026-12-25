@@ -10,8 +10,10 @@ The story the ranking should tell:
   Assigning Ada as its owner closes that finding and opens a credential path.
 - Contoso Research Copilot and Fabric MCP Gateway have Ada as sponsor. A sponsor
   answers for the agent and cannot add its credentials.
-- Ada owns Vendor Payroll Connector and Nightly ETL, so she can add a credential
-  and sign in as those apps without activating Global Administrator.
+- Ada owns Vendor Payroll Connector, so she can add a credential and sign in as
+  that app without activating Global Administrator.
+- Nightly ETL is a managed identity. Ada cannot add a secret to it. She has
+  standing write on the Azure resource that runs it, and that is the path.
 - Abandoned Webhook has the same shape and has gone cold, so the charter marks
   the consent and the credential auto.
 - Chris Berg holds standing Global Administrator and has not used it in 140 days.
@@ -137,6 +139,7 @@ def contoso() -> TrustGraph:
             attested=True,
             created_days_ago=100,
             last_used_days=1,
+            host_resource_id="r-etl-host",
         )
     )
     graph.add_principal(
@@ -217,6 +220,15 @@ def contoso() -> TrustGraph:
     )
     graph.add_resource(
         Resource("r-notes", "Team notes", ResourceKind.DATA, Sensitivity.MODERATE, "p-ada")
+    )
+    graph.add_resource(
+        Resource(
+            "r-etl-host",
+            "Nightly ETL Azure resource",
+            ResourceKind.APP,
+            Sensitivity.MODERATE,
+            "p-ada",
+        )
     )
 
     graph.add_grant(
@@ -341,6 +353,18 @@ def contoso() -> TrustGraph:
             "Sites.Read.Selected",
             Mechanism.GROUP,
             standing=False,
+            created_days_ago=100,
+            last_used_days=1,
+        )
+    )
+    graph.add_grant(
+        Grant(
+            "g-ada-etl-host",
+            "p-ada",
+            "r-etl-host",
+            "Contributor",
+            Mechanism.GROUP,
+            standing=True,
             created_days_ago=100,
             last_used_days=1,
         )

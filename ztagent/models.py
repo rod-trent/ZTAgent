@@ -87,6 +87,7 @@ class Principal:
     secret_age_days: int | None = None
     last_used_days: int | None = None
     created_days_ago: int = 0
+    host_resource_id: str | None = None
 
 
 @dataclass(frozen=True)

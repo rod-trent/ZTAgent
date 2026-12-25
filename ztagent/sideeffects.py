@@ -60,6 +60,10 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
             if owned.kind == PrincipalKind.AI_AGENT and sponsor is None:
                 sponsor = packet.principal_id
             copy.principals[owned.id] = replace(owned, owner_id=None, sponsor_id=sponsor)
+    elif rule == "managed_identity_use" and packet.grant_id:
+        grant = copy.grants.get(packet.grant_id)
+        if grant is not None:
+            copy.grants[grant.id] = replace(grant, standing=False)
     elif rule == "stale_secret":
         principal = copy.principals[packet.principal_id]
         copy.principals[principal.id] = replace(principal, secret_age_days=0)

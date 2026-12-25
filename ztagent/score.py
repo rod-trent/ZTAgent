@@ -64,6 +64,7 @@ RULE_POINTS = {
     "unowned_principal": 4,
     "unattested_sensitive_access": 6,
     "owner_can_add_credential": 10,
+    "managed_identity_use": 6,
 }
 
 # Device health is a human, guest, device, and workload control.
@@ -176,5 +177,36 @@ def score_owner_credential(
         factors.append(("weak_auth", WEAK_AUTH_POINTS))
     factors.append(("owner_credential", OWNER_CREDENTIAL_POINTS))
     if not grant.standing:
+        factors.append(("standing", STANDING_POINTS))
+    return Score(sum(points for _, points in factors), tuple(factors))
+
+
+def score_managed_identity_use(
+    person: Principal,
+    identity: Principal,
+    data_grant: Grant,
+    data_resource: Resource,
+    host_grant: Grant,
+) -> Score:
+    """Score a person using a managed identity through its Azure resource.
+
+    Blast radius comes from the identity's grant. The actor is the person who
+    can write the Azure resource, and that write is standing when the host
+    grant is standing.
+    """
+
+    scored = score_path(identity, data_grant, data_resource, "managed_identity_use")
+    factors = [
+        (name, points)
+        for name, points in scored.factors
+        if not name.startswith("kind:") and name != "unowned" and name != "delegation"
+    ]
+    factors.append((f"kind:{person.kind.value}", KIND_POINTS[person.kind]))
+    if person.kind in ATTESTATION_KINDS and not person.attested:
+        factors.append(("unattested", UNATTESTED_POINTS))
+    if person.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST} and not person.strong_auth:
+        factors.append(("weak_auth", WEAK_AUTH_POINTS))
+    factors.append(("managed_identity_use", 10))
+    if host_grant.standing and not data_grant.standing:
         factors.append(("standing", STANDING_POINTS))
     return Score(sum(points for _, points in factors), tuple(factors))
