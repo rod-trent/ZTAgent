@@ -65,6 +65,7 @@ RULE_POINTS = {
     "unattested_sensitive_access": 6,
     "owner_can_add_credential": 10,
     "managed_identity_use": 6,
+    "managed_identity_attach": 6,
     "managed_identity_host_unread": 6,
     "managed_identity_rbac_unread": 6,
 }
@@ -189,6 +190,7 @@ def score_managed_identity_use(
     data_grant: Grant,
     data_resource: Resource,
     host_grant: Grant,
+    rule_id: str = "managed_identity_use",
 ) -> Score:
     """Score a person using a managed identity through its Azure resource.
 
@@ -197,7 +199,7 @@ def score_managed_identity_use(
     grant is standing.
     """
 
-    scored = score_path(identity, data_grant, data_resource, "managed_identity_use")
+    scored = score_path(identity, data_grant, data_resource, rule_id)
     factors = [
         (name, points)
         for name, points in scored.factors

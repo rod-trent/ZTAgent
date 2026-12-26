@@ -197,7 +197,113 @@ class CharterTests(unittest.TestCase):
         self.assertIn("did not read the Azure resource", finding.summary)
         clear = [path.grant_id for path in result.clear_paths]
         self.assertNotIn("g-etl-ledger", clear)
-        self.assertEqual(clear, ["g-ada-etl-host", "g-ada-ga", "g-ada-wiki"])
+        self.assertNotIn("g-ada-etl-host", clear)
+        self.assertEqual(clear, ["g-ada-ga", "g-ada-wiki"])
+
+    def test_inherited_contributor_reaches_the_managed_identity(self) -> None:
+        from dataclasses import replace
+
+        graph = contoso()
+        graph.add_resource(
+            Resource(
+                "r-etl-sub",
+                "Contoso subscription",
+                ResourceKind.APP,
+                Sensitivity.MODERATE,
+            )
+        )
+        host = graph.resource("r-etl-host")
+        graph.resources[host.id] = replace(host, parent_id="r-etl-sub")
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, resource_id="r-etl-sub")
+        packets = {item.id: item for item in assess(graph).packets}
+        packet = packets["managed_identity_use:p-ada:p-etl"]
+        self.assertEqual(packet.evidence.get("inherited"), "true")
+        self.assertIn("reaches", packet.summary)
+
+    def test_a_read_action_does_not_run_the_azure_resource(self) -> None:
+        from dataclasses import replace
+
+        from ztagent.rules import can_run_azure_resource
+
+        self.assertFalse(can_run_azure_resource("Microsoft.Compute/virtualMachines/read/action"))
+        self.assertTrue(can_run_azure_resource("Microsoft.Compute/virtualMachines/start/action"))
+        graph = contoso()
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, permission="Microsoft.Compute/virtualMachines/read/action")
+        packets = {item.id: item for item in assess(graph).packets}
+        self.assertNotIn("managed_identity_use:p-ada:p-etl", packets)
+
+    def test_a_second_owner_is_ranked(self) -> None:
+        from dataclasses import replace
+
+        graph = contoso()
+        graph.add_principal(
+            Principal(
+                id="p-lee",
+                name="Lee Chen",
+                kind=PrincipalKind.HUMAN,
+                strong_auth=True,
+                attested=True,
+            )
+        )
+        vendor = graph.principal("p-vendor")
+        graph.principals[vendor.id] = replace(vendor, owner_ids=("p-ada", "p-lee"))
+        packets = {item.id: item for item in assess(graph).packets}
+        self.assertIn("owner_can_add_credential:p-ada:p-vendor", packets)
+        self.assertIn("owner_can_add_credential:p-lee:p-vendor", packets)
+
+    def test_user_assigned_attach_is_ranked_when_azure_was_read(self) -> None:
+        graph = contoso()
+        graph.add_principal(
+            Principal(
+                id="p-uai",
+                name="Shared ETL identity",
+                kind=PrincipalKind.WORKLOAD,
+                attested=True,
+                host_resource_id="r-etl-host",
+                host_resource_ids=("r-etl-host",),
+                identity_scope="user",
+                identity_resource_id="r-uai",
+                rbac_read=True,
+            )
+        )
+        graph.add_resource(Resource("r-uai", "Shared ETL identity", ResourceKind.APP, Sensitivity.MODERATE))
+        graph.add_resource(Resource("r-other-vm", "Build VM", ResourceKind.APP, Sensitivity.MODERATE))
+        graph.add_grant(
+            Grant(
+                "g-uai-ledger",
+                "p-uai",
+                "r-ledger",
+                "Files.Read.Selected",
+                Mechanism.OAUTH_CONSENT,
+                standing=True,
+            )
+        )
+        graph.add_grant(
+            Grant(
+                "g-chris-assign",
+                "p-chris",
+                "r-uai",
+                "Managed Identity Operator",
+                Mechanism.GROUP,
+                standing=True,
+            )
+        )
+        graph.add_grant(
+            Grant(
+                "g-chris-vm",
+                "p-chris",
+                "r-other-vm",
+                "Contributor",
+                Mechanism.GROUP,
+                standing=True,
+            )
+        )
+        packets = {item.id: item for item in assess(graph).packets}
+        packet = packets["managed_identity_attach:p-chris:p-uai"]
+        self.assertIn("attach", packet.summary)
+        self.assertIn("run code", packet.title)
 
     def test_unread_azure_rbac_stays_a_finding(self) -> None:
         from dataclasses import replace

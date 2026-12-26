@@ -69,13 +69,28 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
             sponsor = owned.sponsor_id
             if owned.kind == PrincipalKind.AI_AGENT and sponsor is None:
                 sponsor = packet.principal_id
-            copy.principals[owned.id] = replace(owned, owner_id=None, sponsor_id=sponsor)
+            remaining = tuple(
+                owner_id
+                for owner_id in (owned.owner_ids or ((owned.owner_id,) if owned.owner_id else ()))
+                if owner_id != packet.principal_id
+            )
+            copy.principals[owned.id] = replace(
+                owned,
+                owner_id=remaining[0] if remaining else None,
+                owner_ids=remaining,
+                sponsor_id=sponsor,
+            )
     elif rule in {"managed_identity_host_unread", "managed_identity_rbac_unread"}:
         return copy
-    elif rule == "managed_identity_use" and packet.grant_id:
+    elif rule in {"managed_identity_use", "managed_identity_attach"} and packet.grant_id:
         grant = copy.grants.get(packet.grant_id)
         if grant is not None:
             copy.grants[grant.id] = replace(grant, standing=False)
+        run_grant_id = packet.evidence.get("host_grant_id")
+        if rule == "managed_identity_attach" and run_grant_id:
+            run_grant = copy.grants.get(run_grant_id)
+            if run_grant is not None:
+                copy.grants[run_grant.id] = replace(run_grant, standing=False)
     elif rule == "stale_secret":
         principal = copy.principals[packet.principal_id]
         copy.principals[principal.id] = replace(principal, secret_age_days=0)
@@ -117,7 +132,11 @@ def _assign_accountability(graph: TrustGraph, packet: DecisionPacket) -> None:
     if principal.kind == PrincipalKind.AI_AGENT:
         graph.principals[principal.id] = replace(principal, sponsor_id=person_id)
     else:
-        graph.principals[principal.id] = replace(principal, owner_id=person_id)
+        graph.principals[principal.id] = replace(
+            principal,
+            owner_id=person_id,
+            owner_ids=(person_id,),
+        )
 
 
 def _narrow(graph: TrustGraph, grant_id: str) -> None:

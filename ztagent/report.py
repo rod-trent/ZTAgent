@@ -13,6 +13,7 @@ from ztagent.version import __version__
 def render(
     assessment: Assessment,
     authorizations: dict[str, dict[str, str]] | None = None,
+    ended: list[dict[str, str]] | None = None,
 ) -> str:
     lines = [
         assessment.estate,
@@ -35,6 +36,15 @@ def render(
     lines.extend(_index(assessment, Disposition.AUTO))
     lines.extend(["", "Watch"])
     lines.extend(_index(assessment, Disposition.WATCH))
+    lines.extend(["", "Paths that ended"])
+    if not ended:
+        lines.append("  None")
+    else:
+        for item in ended:
+            lines.append(
+                f"  {item.get('packet_id', '')}  ended {item.get('ended_at', '')}  "
+                f"decision {item.get('decision_id', '')}"
+            )
     lines.extend(["", "Clear paths"])
     if not assessment.clear_paths:
         lines.append("  None")
@@ -51,6 +61,7 @@ def render(
 def to_json(
     assessment: Assessment,
     authorizations: dict[str, dict[str, str]] | None = None,
+    ended: list[dict[str, str]] | None = None,
 ) -> str:
     payload = {
         "estate": assessment.estate,
@@ -74,6 +85,7 @@ def to_json(
             _packet_dict(rank, packet, (authorizations or {}).get(packet.id))
             for rank, packet in enumerate(assessment.packets, start=1)
         ],
+        "ended_paths": ended or [],
         "clear_paths": [
             {
                 "grant_id": path.grant_id,

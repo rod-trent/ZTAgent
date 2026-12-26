@@ -104,10 +104,9 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         unowned = _unowned_principal(graph, principal)
         if unowned is not None:
             hits.append(unowned)
-        credential = _owner_can_add_credential(graph, principal)
-        if credential is not None:
-            hits.append(credential)
+        hits.extend(_owner_can_add_credential(graph, principal))
         hits.extend(_managed_identity_use(graph, principal))
+        hits.extend(_managed_identity_attach(graph, principal))
         unread = _managed_identity_unread(graph, principal)
         if unread is not None:
             hits.append(unread)
@@ -122,8 +121,24 @@ def accountable(principal: Principal) -> bool:
     """
 
     if principal.kind == PrincipalKind.AI_AGENT:
-        return principal.sponsor_id is not None or principal.owner_id is not None
-    return principal.owner_id is not None
+        return principal.sponsor_id is not None or bool(graph_owners(principal))
+    return bool(graph_owners(principal))
+
+
+def graph_owners(principal: Principal) -> tuple[str, ...]:
+    if principal.owner_ids:
+        return principal.owner_ids
+    if principal.owner_id:
+        return (principal.owner_id,)
+    return ()
+
+
+def graph_hosts(principal: Principal) -> tuple[str, ...]:
+    if principal.host_resource_ids:
+        return principal.host_resource_ids
+    if principal.host_resource_id:
+        return (principal.host_resource_id,)
+    return ()
 
 
 def proposed_person(graph: TrustGraph) -> Principal | None:
@@ -137,7 +152,7 @@ def proposed_person(graph: TrustGraph) -> Principal | None:
         named = sum(
             1
             for item in graph.principals.values()
-            if item.owner_id == person.id or item.sponsor_id == person.id
+            if person.id in graph_owners(item) or item.sponsor_id == person.id
         )
         return (named, person.id)
 
@@ -596,19 +611,16 @@ def _unowned_principal(graph: TrustGraph, principal: Principal) -> RuleHit | Non
     )
 
 
-def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> RuleHit | None:
+def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> list[RuleHit]:
     # A managed identity service principal cannot be modified directly.
     # Azure manages its credentials. An owner cannot add a secret to it.
     if principal.kind == PrincipalKind.WORKLOAD:
-        return None
-    if principal.kind not in CREDENTIAL_KINDS or principal.owner_id is None:
-        return None
-    owner = graph.principals.get(principal.owner_id)
-    if owner is None:
-        return None
+        return []
+    if principal.kind not in CREDENTIAL_KINDS:
+        return []
     grant = credential_grant(graph, principal)
     if grant is None:
-        return None
+        return []
     resource = graph.resource(grant.resource_id)
     capable = (
         is_broad(grant.permission)
@@ -616,56 +628,64 @@ def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> RuleHi
         or resource.sensitivity in SENSITIVE
     )
     disposition = Disposition.APPROVE if capable else Disposition.WATCH
-    if principal.kind == PrincipalKind.AI_AGENT:
-        action = (
-            f"Replace {owner.name} as owner of {principal.name} with a sponsor. "
-            f"A sponsor answers for the agent and cannot add a credential. "
-            f"Move {principal.name} to a managed identity or a federated credential."
+    hits: list[RuleHit] = []
+    for owner_id in graph_owners(principal):
+        owner = graph.principals.get(owner_id)
+        if owner is None:
+            continue
+        if principal.kind == PrincipalKind.AI_AGENT:
+            action = (
+                f"Replace {owner.name} as owner of {principal.name} with a sponsor. "
+                f"A sponsor answers for the agent and cannot add a credential. "
+                f"Move {principal.name} to a managed identity or a federated credential."
+            )
+        else:
+            action = (
+                f"Remove {owner.name} as owner of {principal.name}, or require approval "
+                f"before a credential is added. Prefer a managed identity or a federated "
+                f"credential so ownership does not carry {grant.permission} on {resource.name}."
+            )
+        evidence = {
+            "owner_id": owner.id,
+            "owned_id": principal.id,
+            "owned_name": principal.name,
+            "credential_grant_id": grant.id,
+        }
+        if not capable:
+            evidence["watch_because"] = "narrow_owned_access"
+        hits.append(
+            _hit(
+                rule_id="owner_can_add_credential",
+                scope="principal",
+                disposition=disposition,
+                title="Owner can add a credential and sign in as the app",
+                summary=(
+                    f"{owner.name} owns {principal.name}. An owner can add a secret or certificate "
+                    f"and authenticate as {principal.name}, which holds {grant.permission} on "
+                    f"{resource.name}. That path does not require a directory role to be active."
+                ),
+                action=action,
+                impact=(
+                    f"{owner.name} -> credential on {principal.name} -> {resource.name} "
+                    f"({resource.sensitivity.value}) via {grant.permission}"
+                ),
+                rollback=f"Restore {owner.name} as owner of {principal.name}.",
+                principal=owner,
+                grant=grant,
+                resource=resource,
+                evidence=evidence,
+            )
         )
-    else:
-        action = (
-            f"Remove {owner.name} as owner of {principal.name}, or require approval "
-            f"before a credential is added. Prefer a managed identity or a federated "
-            f"credential so ownership does not carry {grant.permission} on {resource.name}."
-        )
-    evidence = {
-        "owner_id": owner.id,
-        "owned_id": principal.id,
-        "owned_name": principal.name,
-        "credential_grant_id": grant.id,
-    }
-    if not capable:
-        evidence["watch_because"] = "narrow_owned_access"
-    return _hit(
-        rule_id="owner_can_add_credential",
-        scope="principal",
-        disposition=disposition,
-        title="Owner can add a credential and sign in as the app",
-        summary=(
-            f"{owner.name} owns {principal.name}. An owner can add a secret or certificate "
-            f"and authenticate as {principal.name}, which holds {grant.permission} on "
-            f"{resource.name}. That path does not require a directory role to be active."
-        ),
-        action=action,
-        impact=(
-            f"{owner.name} -> credential on {principal.name} -> {resource.name} "
-            f"({resource.sensitivity.value}) via {grant.permission}"
-        ),
-        rollback=f"Restore {owner.name} as owner of {principal.name}.",
-        principal=owner,
-        grant=grant,
-        resource=resource,
-        evidence=evidence,
-    )
+    return hits
 
 
 def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHit]:
     """Rank who can use a managed identity through the Azure resource that runs it."""
 
-    if identity.kind != PrincipalKind.WORKLOAD or not identity.host_resource_id:
+    if identity.kind != PrincipalKind.WORKLOAD:
         return []
-    host = graph.resources.get(identity.host_resource_id)
-    if host is None:
+    hosts = [graph.resources[host_id] for host_id in graph_hosts(identity) if host_id in graph.resources]
+    if not hosts:
         return []
     data_grant = credential_grant(graph, identity)
     if data_grant is None:
@@ -678,20 +698,115 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
     )
     disposition = Disposition.APPROVE if capable else Disposition.WATCH
     hits: list[RuleHit] = []
-    for grant in graph.grants.values():
-        if grant.resource_id != host.id or not grant.standing:
-            continue
-        if not can_run_azure_resource(grant.permission):
-            continue
-        person = graph.principals.get(grant.principal_id)
-        if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
+    seen: set[str] = set()
+    for host in hosts:
+        for grant in graph.grants.values():
+            if not grant.standing or not graph.covers(grant.resource_id, host.id):
+                continue
+            if not can_run_azure_resource(grant.permission):
+                continue
+            person = graph.principals.get(grant.principal_id)
+            if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
+                continue
+            if person.id in seen:
+                continue
+            seen.add(person.id)
+            assigned = graph.resource(grant.resource_id)
+            evidence = {
+                "person_id": person.id,
+                "identity_id": identity.id,
+                "identity_name": identity.name,
+                "host_resource_id": host.id,
+                "host_grant_id": grant.id,
+                "assignment_scope": assigned.id,
+                "data_grant_id": data_grant.id,
+                "data_permission": data_grant.permission,
+            }
+            if assigned.id != host.id:
+                evidence["inherited"] = "true"
+            if not capable:
+                evidence["watch_because"] = "narrow_managed_identity_access"
+            where = host.name if assigned.id == host.id else f"{assigned.name}, which reaches {host.name}"
+            hits.append(
+                _hit(
+                    rule_id="managed_identity_use",
+                    scope="principal",
+                    disposition=disposition,
+                    title="Person can use a managed identity through its Azure resource",
+                    summary=(
+                        f"{person.name} has standing {grant.permission} on {where}. "
+                        f"That lets {person.name} use {identity.name}, a managed identity. "
+                        f"Azure manages the identity's credentials, and an owner cannot add a secret to it. "
+                        f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
+                    ),
+                    action=(
+                        f"Remove {person.name}'s standing {grant.permission} on {assigned.name}, "
+                        f"or require approval before that Azure resource can use {identity.name}."
+                    ),
+                    impact=(
+                        f"{person.name} -> {host.name} -> {identity.name} -> {data_resource.name} "
+                        f"({data_resource.sensitivity.value}) via {data_grant.permission}"
+                    ),
+                    rollback=(
+                        f"Restore standing {grant.permission} on {assigned.name} for {person.name}."
+                    ),
+                    principal=person,
+                    grant=grant,
+                    resource=data_resource,
+                    evidence=evidence,
+                )
+            )
+    return hits
+
+
+def can_assign_managed_identity(permission: str) -> bool:
+    """True when the assignment can attach a user-assigned identity to a resource."""
+
+    if permission in {"Owner", "Contributor", "Managed Identity Operator"}:
+        return True
+    if permission.endswith("Contributor"):
+        return True
+    lowered = permission.lower()
+    return "userassignedidentities/assign" in lowered or lowered.endswith("/assign/action")
+
+
+def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[RuleHit]:
+    """Rank who can attach a user-assigned identity to a resource where they can run code."""
+
+    if identity.kind != PrincipalKind.WORKLOAD or identity.identity_scope != "user":
+        return []
+    if not identity.rbac_read or not graph_hosts(identity):
+        return []
+    data_grant = credential_grant(graph, identity)
+    if data_grant is None:
+        return []
+    data_resource = graph.resource(data_grant.resource_id)
+    identity_resource = identity.identity_resource_id
+    capable = (
+        is_broad(data_grant.permission)
+        or is_privileged(data_grant.permission)
+        or data_resource.sensitivity in SENSITIVE
+    )
+    disposition = Disposition.APPROVE if capable else Disposition.WATCH
+    current_hosts = set(graph_hosts(identity))
+    hits: list[RuleHit] = []
+    people = [
+        principal
+        for principal in graph.principals.values()
+        if principal.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST}
+    ]
+    for person in people:
+        assign_grant = _assign_grant(graph, person.id, identity_resource)
+        run_grant, run_host = _run_grant_elsewhere(graph, person.id, current_hosts)
+        if assign_grant is None or run_grant is None or run_host is None:
             continue
         evidence = {
             "person_id": person.id,
             "identity_id": identity.id,
             "identity_name": identity.name,
-            "host_resource_id": host.id,
-            "host_grant_id": grant.id,
+            "assign_grant_id": assign_grant.id,
+            "host_grant_id": run_grant.id,
+            "host_resource_id": run_host.id,
             "data_grant_id": data_grant.id,
             "data_permission": data_grant.permission,
         }
@@ -699,34 +814,71 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
             evidence["watch_because"] = "narrow_managed_identity_access"
         hits.append(
             _hit(
-                rule_id="managed_identity_use",
+                rule_id="managed_identity_attach",
                 scope="principal",
                 disposition=disposition,
-                title="Person can use a managed identity through its Azure resource",
+                title="Person can attach a user-assigned identity where they can run code",
                 summary=(
-                    f"{person.name} has standing {grant.permission} on {host.name}. "
-                    f"That lets {person.name} use {identity.name}, a managed identity. "
-                    f"Azure manages the identity's credentials, and an owner cannot add a secret to it. "
+                    f"{person.name} can assign {identity.name} and has standing {run_grant.permission} "
+                    f"on {run_host.name}. A user-assigned identity can be attached to another resource. "
                     f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
                 ),
                 action=(
-                    f"Remove {person.name}'s standing {grant.permission} on {host.name}, "
-                    f"or require approval before that Azure resource can use {identity.name}."
+                    f"Remove {person.name}'s standing ability to assign {identity.name}, "
+                    f"or remove standing {run_grant.permission} on {run_host.name}."
                 ),
                 impact=(
-                    f"{person.name} -> {host.name} -> {identity.name} -> {data_resource.name} "
+                    f"{person.name} -> attach {identity.name} on {run_host.name} -> {data_resource.name} "
                     f"({data_resource.sensitivity.value}) via {data_grant.permission}"
                 ),
                 rollback=(
-                    f"Restore standing {grant.permission} on {host.name} for {person.name}."
+                    f"Restore {person.name}'s assignment rights on {identity.name} and "
+                    f"standing {run_grant.permission} on {run_host.name}."
                 ),
                 principal=person,
-                grant=grant,
+                grant=assign_grant,
                 resource=data_resource,
                 evidence=evidence,
             )
         )
     return hits
+
+
+def _assign_grant(graph: TrustGraph, person_id: str, identity_resource: str | None) -> Grant | None:
+    for grant in graph.grants.values():
+        if grant.principal_id != person_id or not grant.standing:
+            continue
+        if not can_assign_managed_identity(grant.permission):
+            continue
+        if identity_resource and (
+            grant.resource_id == identity_resource or graph.covers(grant.resource_id, identity_resource)
+        ):
+            return grant
+        if identity_resource is None and can_assign_managed_identity(grant.permission):
+            return grant
+    return None
+
+
+def _run_grant_elsewhere(
+    graph: TrustGraph, person_id: str, current_hosts: set[str]
+) -> tuple[Grant | None, Resource | None]:
+    for grant in graph.grants.values():
+        if grant.principal_id != person_id or not grant.standing:
+            continue
+        if not can_run_azure_resource(grant.permission):
+            continue
+        resource = graph.resources.get(grant.resource_id)
+        if resource is None:
+            continue
+        if resource.id in current_hosts:
+            continue
+        if any(graph.covers(resource.id, host_id) or graph.covers(host_id, resource.id) for host_id in current_hosts):
+            # A grant on the current host, or on a parent that already reaches it,
+            # is the use path. Attach is the path onto a different resource.
+            if resource.id in current_hosts or any(graph.covers(grant.resource_id, host_id) for host_id in current_hosts):
+                continue
+        return grant, resource
+    return None, None
 
 
 RUN_ROLES = frozenset(
@@ -750,7 +902,10 @@ def can_run_azure_resource(permission: str) -> bool:
         return True
     if permission.endswith("/write") or "/write" in permission:
         return True
-    return permission.endswith("/action")
+    if not permission.endswith("/action"):
+        return False
+    lowered = permission.lower()
+    return any(token in lowered for token in ("/start/", "/restart/", "/runcommand/", "/redeploy/", "/poweroff/"))
 
 
 def map_read_gaps(graph: TrustGraph) -> list[str]:
@@ -760,8 +915,8 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
     for principal in graph.principals.values():
         if principal.kind != PrincipalKind.WORKLOAD or credential_grant(graph, principal) is None:
             continue
-        host = graph.resources.get(principal.host_resource_id or "")
-        if host is None:
+        hosts = [graph.resources[host_id] for host_id in graph_hosts(principal) if host_id in graph.resources]
+        if not hosts:
             if principal.identity_scope == "user":
                 notes.append(
                     f"{principal.name}: the Azure resources that use this user-assigned identity were not read."
@@ -769,7 +924,7 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
             else:
                 notes.append(f"{principal.name}: the Azure resource was not read.")
         elif not principal.rbac_read:
-            notes.append(f"{principal.name}: Azure RBAC on {host.name} was not read.")
+            notes.append(f"{principal.name}: Azure RBAC on {hosts[0].name} was not read.")
     return notes
 
 
@@ -780,7 +935,8 @@ def _managed_identity_unread(graph: TrustGraph, identity: Principal) -> RuleHit 
     if data_grant is None:
         return None
     data_resource = graph.resource(data_grant.resource_id)
-    host = graph.resources.get(identity.host_resource_id or "")
+    hosts = [graph.resources[host_id] for host_id in graph_hosts(identity) if host_id in graph.resources]
+    host = hosts[0] if hosts else None
     capable = (
         is_broad(data_grant.permission)
         or is_privileged(data_grant.permission)
@@ -845,3 +1001,23 @@ def _managed_identity_unread(graph: TrustGraph, identity: Principal) -> RuleHit 
         resource=data_resource,
         evidence=evidence,
     )
+
+
+def unread_host_hides_run_grant(graph: TrustGraph, grant: Grant) -> bool:
+    """True when a standing Azure run grant must stay off the clear list.
+
+    If a managed identity holds access and the map did not read its host, a
+    Contributor grant can still be the path even though the link is missing.
+    """
+
+    if not grant.standing or not can_run_azure_resource(grant.permission):
+        return False
+    person = graph.principals.get(grant.principal_id)
+    if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
+        return False
+    for principal in graph.principals.values():
+        if principal.kind != PrincipalKind.WORKLOAD or credential_grant(graph, principal) is None:
+            continue
+        if not graph_hosts(principal):
+            return True
+    return False

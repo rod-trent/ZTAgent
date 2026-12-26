@@ -210,6 +210,53 @@ class StaleRankingTests(unittest.TestCase):
         self.assertEqual(etl.side_effects.get("opens"), [])
         self.assertEqual(by_id["enforcer:owner_can_add_credential:p-ada:p-vendor"].status, "retired")
 
+    def test_a_remap_keeps_an_authorized_fixture_fix_and_records_the_end(self) -> None:
+        self._rank()
+        authorize_task(
+            self.ledger,
+            "enforcer:owner_can_add_credential:p-ada:p-vendor",
+            full=False,
+            by="Ada Lopez",
+        )
+        _events, state = sync_ledger(self.ledger)
+        self.assertEqual({item.id: item.status for item in views(state)}["cartographer:map~2"], "pending")
+        authorize_task(self.ledger, "cartographer:map~2", full=False, by="Ada Lopez")
+        events, state = sync_ledger(self.ledger)
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        self.assertIsNone(graph.principal("p-vendor").owner_id)
+        accepted = next(
+            event
+            for event in events
+            if event.kind == "task_accepted" and event.request_id == "cartographer:map~2"
+        )
+        self.assertIn("Source: contoso-fixture", accepted.message)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = main(["--ledger", str(self.ledger), "assess", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout.getvalue())
+        ended = next(
+            item
+            for item in payload["ended_paths"]
+            if item["packet_id"] == "owner_can_add_credential:p-ada:p-vendor"
+        )
+        self.assertTrue(ended["ended_at"])
+        self.assertTrue(ended["decision_id"])
+
+    def test_denying_a_remap_stops_the_next_read(self) -> None:
+        from ztagent.agents import deny_task
+
+        self._rank()
+        deny_task(
+            self.ledger,
+            "cartographer:map~2",
+            by="Ada Lopez",
+            reason="The directory has not changed.",
+        )
+        _events, state = sync_ledger(self.ledger)
+        self.assertNotIn("cartographer:map~3", {item.id for item in views(state)})
+
     def test_a_returned_payroll_owner_path_opens_a_new_request(self) -> None:
         first = "enforcer:owner_can_add_credential:p-ada:p-vendor"
         second = "enforcer:owner_can_add_credential:p-ada:p-vendor~2"

@@ -46,6 +46,10 @@ MAP_ID = "cartographer:map"
 RANK_ID = "assessor:rank"
 UNREAD_RULES = frozenset({"managed_identity_host_unread", "managed_identity_rbac_unread"})
 
+
+def is_map_request(request_id: str) -> bool:
+    return request_id == MAP_ID or request_id.startswith(MAP_ID + "~")
+
 Clock = Callable[[], str]
 
 
@@ -599,6 +603,8 @@ def _due(
             estate = graph_from_dict(raw)
     retired = _retire_stale(estate, replay(state.events + events), clock, cursor)
     events.extend(retired)
+    ended = _path_ended(estate, replay(state.events + events), clock, cursor + len(retired))
+    events.extend(ended)
     return events
 
 
@@ -608,6 +614,9 @@ def _missing_suggestions(graph: TrustGraph, state: LogState) -> list[dict[str, A
         specs.append(_map_suggestion(graph))
     if MAP_ID in state.accepted and RANK_ID not in state.records:
         specs.append(_rank_suggestion(state))
+    remap = _remap_suggestion(state)
+    if remap is not None:
+        specs.append(remap)
     specs.extend(_alert_suggestions(state))
     rank_accept = _accept_event(state, RANK_ID)
     if rank_accept is not None and RANK_ID in state.accepted:
@@ -638,6 +647,61 @@ def _missing_suggestions(graph: TrustGraph, state: LogState) -> list[dict[str, A
             continue
         specs.append(_evidence_suggestion(record, state))
     return specs
+
+
+def _remap_suggestion(state: LogState) -> dict[str, Any] | None:
+    """Ask to read the directory again after the ranking, until a person denies that read."""
+
+    if RANK_ID not in state.accepted:
+        return None
+    latest = _latest_map_record(state)
+    if latest is None or latest.id not in state.accepted:
+        return None
+    if any(is_map_request(record.id) and record.id in state.denied for record in state.records.values()):
+        return None
+    request_id, occurrence = _next_map_request(state)
+    if request_id in state.records:
+        return None
+    source = _accept_event(state, latest.id)
+    source_id = "" if source is None else source.id
+    return dict(
+        agent=CARTOGRAPHER,
+        kind="task_suggested",
+        message="Suggest reading the directory again. The earlier map stays in the audit log.",
+        actor=CARTOGRAPHER,
+        request_id=request_id,
+        sources=(source_id,) if source_id else (),
+        data={
+            "task": AGENT_TASK[CARTOGRAPHER],
+            "summary": "Read the directory again and write the current map into the audit log.",
+            "action": "Read the estate as it is now. A path that returned becomes a new decision.",
+            "rollback": "The earlier map stays in the log. Later tasks use the latest authorized map.",
+            "depends_on": [RANK_ID],
+            "ready_when": "accepted",
+            "recommendation": "required",
+            "impact": "the current directory",
+            "occurrence": occurrence,
+        },
+    )
+
+
+def _latest_map_record(state: LogState) -> TaskRecord | None:
+    found: TaskRecord | None = None
+    for record in state.records.values():
+        if not is_map_request(record.id):
+            continue
+        if found is None or record.occurrence >= found.occurrence:
+            found = record
+    return found
+
+
+def _next_map_request(state: LogState) -> tuple[str, int]:
+    if MAP_ID not in state.records:
+        return MAP_ID, 1
+    occurrence = 2
+    while f"{MAP_ID}~{occurrence}" in state.records:
+        occurrence += 1
+    return f"{MAP_ID}~{occurrence}", occurrence
 
 
 def _map_suggestion(graph: TrustGraph) -> dict[str, Any]:
@@ -825,13 +889,15 @@ def _acceptance(
     read_directory: bool = False,
 ) -> AuditEvent:
     data: dict[str, Any] = {"applied": False}
-    if record.id == MAP_ID:
+    if is_map_request(record.id):
         source = "provided"
         alerts: list[dict[str, Any]] = []
         if read_directory:
             mapped = read_estate()
             graph = mapped.graph
             source = mapped.source
+            if record.id != MAP_ID and source == "contoso-fixture":
+                graph = _replay_fixture_fixes(graph, state)
             alerts = [
                 {
                     "id": alert.id,
@@ -959,6 +1025,11 @@ def _acceptance(
                         "graph": graph_to_dict(updated),
                         "identity": record.agent,
                         "assumptions_hold": note == "",
+                        "packet_id": record.packet_id,
+                        "grant_id": None if packet is None else packet.get("grant_id"),
+                        "principal_id": principal_id,
+                        "resource_id": None if packet is None else packet.get("resource_id"),
+                        "evidence": {} if packet is None else packet.get("evidence") or {},
                     }
                 )
     else:
@@ -1186,10 +1257,135 @@ def _stored_packet(state: LogState, packet_id: str) -> dict[str, Any] | None:
 
 
 def _map_source(state: LogState) -> str:
-    mapped = _accept_event(state, MAP_ID)
+    latest = _latest_map_record(state)
+    mapped = None if latest is None else _accept_event(state, latest.id)
+    if mapped is None or not mapped.data:
+        mapped = _accept_event(state, MAP_ID)
     if mapped is None or not mapped.data:
         return "provided"
     return str(mapped.data.get("source", "provided"))
+
+
+def _replay_fixture_fixes(graph: TrustGraph, state: LogState) -> TrustGraph:
+    """Reapply authorized Contoso fixes after a fixture remap.
+
+    A live tenant is the source of truth. The fixture is not, so a remap of the
+    fixture keeps the changes a person already authorized in this log.
+    """
+
+    from ztagent.sideeffects import apply_fix
+    from ztagent.writeback import _disable_stolen_credential, _packet
+
+    updated = graph
+    for event in state.events:
+        if event.kind != "task_accepted":
+            continue
+        data = event.data or {}
+        if not data.get("applied"):
+            continue
+        record = state.records.get(event.request_id)
+        if record is None or not record.rule_id:
+            continue
+        if record.rule_id == "token_theft":
+            principal_id = record.packet_id or str(data.get("principal_id") or "")
+            if principal_id in updated.principals:
+                updated = _disable_stolen_credential(updated, principal_id)
+            continue
+        raw = {
+            "id": record.packet_id,
+            "rule_id": record.rule_id,
+            "recommendation": data.get("recommendation") or record.recommendation or "approve",
+            "score": data.get("score") or record.score or 0,
+            "summary": data.get("summary") or record.summary,
+            "action": data.get("action") or record.action,
+            "rollback": data.get("rollback") or record.rollback,
+            "grant_id": data.get("grant_id"),
+            "principal_id": data.get("principal_id") or "",
+            "resource_id": data.get("resource_id"),
+            "evidence": data.get("evidence") or {},
+        }
+        stored = _stored_packet(state, record.packet_id)
+        if stored is not None:
+            raw["grant_id"] = raw["grant_id"] or stored.get("grant_id")
+            raw["principal_id"] = raw["principal_id"] or stored.get("principal_id") or ""
+            raw["resource_id"] = raw["resource_id"] or stored.get("resource_id")
+            raw["evidence"] = raw["evidence"] or stored.get("evidence") or {}
+        try:
+            updated = apply_fix(updated, _packet(raw))
+        except (KeyError, ValueError):
+            continue
+    return updated
+
+
+def _path_ended(
+    graph: TrustGraph,
+    state: LogState,
+    clock: Clock,
+    cursor: int,
+) -> list[AuditEvent]:
+    """Record the later event that ended a path a person had already decided."""
+
+    if RANK_ID not in state.accepted:
+        return []
+    current = {packet.id for packet in assess(graph).packets}
+    recorded = {
+        event.request_id
+        for event in state.events
+        if event.kind == "path_ended"
+    }
+    source = _latest_graph_event(state)
+    events: list[AuditEvent] = []
+    for record in _ordered_records(state):
+        if not record.packet_id or record.packet_id in current:
+            continue
+        if record.id not in state.accepted and record.id not in state.granted:
+            continue
+        if record.id in recorded:
+            continue
+        decision = state.granted.get(record.id)
+        accepted = _accept_event(state, record.id)
+        ended_by = source or ("" if accepted is None else accepted.id)
+        ended_at = clock()
+        events.append(
+            _event(
+                cursor + len(events),
+                lambda ended_at=ended_at: ended_at,
+                agent=EVIDENCE,
+                kind="path_ended",
+                message=(
+                    f"The path for {record.id} ended. "
+                    f"The decision stays in the log. The path ended at {ended_at}."
+                ),
+                actor=EVIDENCE,
+                request_id=record.id,
+                sources=tuple(item for item in ((decision.id if decision else ""), ended_by) if item),
+                data={
+                    "packet_id": record.packet_id,
+                    "rule_id": record.rule_id,
+                    "decision_id": "" if decision is None else decision.id,
+                    "ended_by": ended_by,
+                    "ended_at": ended_at,
+                },
+            )
+        )
+    return events
+
+
+def ended_paths(state: LogState) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    for event in state.events:
+        if event.kind != "path_ended" or not event.data:
+            continue
+        found.append(
+            {
+                "request_id": event.request_id,
+                "packet_id": str(event.data.get("packet_id", "")),
+                "decision_id": str(event.data.get("decision_id", "")),
+                "ended_by": str(event.data.get("ended_by", "")),
+                "ended_at": str(event.data.get("ended_at", event.at)),
+            }
+        )
+    return found
 
 
 def _packet_source(packet: DecisionPacket) -> dict[str, Any]:

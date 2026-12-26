@@ -12,7 +12,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ztagent.agents import authorize_task, sync_ledger
-from ztagent.connectors import managed_identity_link, read_estate
+from ztagent.azure import assignment_grant, hosts_from_resource_graph, parent_scopes
+from ztagent.connectors import app_role_permission, managed_identity_link, managed_identity_resource, read_estate
 from ztagent.estate import latest_graph
 from ztagent.identities import IDENTITIES, charter_violations
 from ztagent.writeback import WriteBackError, apply_authorized
@@ -94,6 +95,50 @@ class ConnectorTests(unittest.TestCase):
         scope, found = managed_identity_link(["isExplicit=True", identity])
         self.assertEqual(scope, "user")
         self.assertIsNone(found)
+        self.assertEqual(managed_identity_resource(["isExplicit=True", identity]), identity)
+
+    def test_app_role_ids_resolve_to_permission_names(self) -> None:
+        role_id = "df021288-bdef-4463-88db-98f22de89214"
+        self.assertEqual(
+            app_role_permission(role_id, {role_id: "User.Read.All"}),
+            "User.Read.All",
+        )
+        self.assertEqual(app_role_permission(role_id, {}), role_id)
+
+    def test_azure_helpers_keep_inherited_scopes_and_user_assigned_hosts(self) -> None:
+        host = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/etl"
+        identity = (
+            "/subscriptions/sub/resourceGroups/rg/providers/"
+            "Microsoft.ManagedIdentity/userAssignedIdentities/etl"
+        )
+        self.assertEqual(
+            parent_scopes(host),
+            ["/subscriptions/sub", "/subscriptions/sub/resourceGroups/rg"],
+        )
+        hosts = hosts_from_resource_graph(
+            identity,
+            [
+                {
+                    "id": host,
+                    "identity": {"userAssignedIdentities": {identity: {"principalId": "pid"}}},
+                }
+            ],
+        )
+        self.assertEqual(hosts, [host])
+        grant = assignment_grant(
+            {
+                "id": host + "/providers/Microsoft.Authorization/roleAssignments/role-1",
+                "properties": {
+                    "principalId": "p-ada",
+                    "scope": "/subscriptions/sub",
+                    "roleDefinitionId": "/subscriptions/sub/providers/Microsoft.Authorization/roleDefinitions/b24988ac",
+                },
+            },
+            "Contributor",
+        )
+        self.assertIsNotNone(grant)
+        self.assertEqual(grant.permission, "Contributor")
+        self.assertEqual(grant.resource_id, "/subscriptions/sub")
 
     def test_agent_identities_have_no_standing_admin(self) -> None:
         graph = read_estate().graph

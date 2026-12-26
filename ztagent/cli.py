@@ -8,13 +8,14 @@ import sys
 from pathlib import Path
 
 from ztagent.agents import (
-    MAP_ID,
     RANK_ID,
     AuthorizationError,
     TaskView,
     authorize_task,
     default_ledger,
     deny_task,
+    ended_paths,
+    is_map_request,
     packet_authorization,
     render_queue,
     sync_ledger,
@@ -163,13 +164,17 @@ def _assess(ledger: Path, *, as_json: bool) -> int:
         }
         for packet_id, item in packet_authorization(state).items()
     }
-    print(to_json(assessment, authorizations) if as_json else render(assessment, authorizations), end="")
+    ended = ended_paths(state)
+    print(
+        to_json(assessment, authorizations, ended) if as_json else render(assessment, authorizations, ended),
+        end="",
+    )
     return 0
 
 
 def _graph(ledger: Path) -> int:
     _events, state = sync_ledger(ledger)
-    if not any(event.kind == "task_accepted" and event.request_id == MAP_ID for event in state.events):
+    if not any(event.kind == "task_accepted" and is_map_request(event.request_id) for event in state.events):
         print("The cartographer is not authorized to publish the map.")
         print(render_queue(state), end="")
         return 1

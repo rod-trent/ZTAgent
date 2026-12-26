@@ -16,6 +16,7 @@ from ztagent.agents import (
     AGENTS,
     MAP_ID,
     RANK_ID,
+    is_map_request,
     AuthorizationError,
     authorize_task,
     deny_task,
@@ -113,7 +114,7 @@ def payload(events, state) -> dict:
                 "assumption_note": item.assumption_note,
             }
         )
-    map_data = _accepted_data(events, MAP_ID)
+    map_data = _latest_map_data(events)
     rank_accepted = _accepted_data(events, RANK_ID) is not None
     clear = []
     if rank_accepted:
@@ -159,6 +160,13 @@ def _impact(state, request_id: str) -> str:
     return record.impact
 
 
+def _latest_map_data(events) -> dict | None:
+    for event in reversed(events):
+        if event.kind == "task_accepted" and is_map_request(event.request_id):
+            return event.data or {}
+    return None
+
+
 def _accepted_data(events, request_id: str) -> dict | None:
     for event in reversed(events):
         if event.kind == "task_accepted" and event.request_id == request_id:
@@ -184,6 +192,8 @@ def _hint(items: list[dict], rank_accepted: bool) -> str:
         )
     if rank_accepted and any(item["status"] == "pending" and item["agent"] == "evidence" for item in items):
         return "The evidence agent is asking to record each decision so the other agents can read it later."
+    if any(item["status"] == "pending" and is_map_request(item["id"]) and item["id"] != MAP_ID for item in items):
+        return "The cartographer is asking to read the directory again. The earlier map stays in the log."
     if any(item["status"] == "pending" for item in items):
         return "A task is waiting for a person."
     return "Every current task has a decision. Reset the simulation to walk it again."

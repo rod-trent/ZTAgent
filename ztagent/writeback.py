@@ -92,17 +92,62 @@ def _graph_write(rule_id: str, packet: dict | None, principal_id: str) -> str:
         return f"Removed app role assignment {grant_id}."
     if rule_id == "token_theft":
         return "Live credential disable is recorded for review. No secret was written to the log."
+    if rule_id == "owner_can_add_credential":
+        owner_id = "" if packet is None else str(packet.get("principal_id") or "")
+        owned_id = "" if packet is None else str((packet.get("evidence") or {}).get("owned_id") or "")
+        if owner_id and owned_id:
+            _graph_delete(f"/servicePrincipals/{owned_id}/owners/{owner_id}/$ref")
+            return f"Removed owner {owner_id} from {owned_id}."
+    if rule_id == "unowned_principal":
+        person_id = "" if packet is None else str((packet.get("evidence") or {}).get("proposed_person_id") or "")
+        owned_id = principal_id
+        if person_id and owned_id:
+            _graph_post(
+                f"/servicePrincipals/{owned_id}/owners/$ref",
+                {"@odata.id": f"https://graph.microsoft.com/v1.0/directoryObjects/{person_id}"},
+            )
+            return f"Assigned owner {person_id} to {owned_id}."
+    if rule_id in {"managed_identity_use", "managed_identity_attach"} and grant_id:
+        from ztagent.azure import azure_configured, delete_role_assignment
+
+        if not azure_configured():
+            return "Azure credentials are not configured, so the live assignment was not changed."
+        if grant_id.startswith("/subscriptions/") or "/providers/Microsoft.Authorization/roleAssignments/" in grant_id:
+            delete_role_assignment(grant_id)
+            detail = f"Removed Azure role assignment {grant_id}."
+            run_grant = "" if packet is None else str((packet.get("evidence") or {}).get("host_grant_id") or "")
+            if rule_id == "managed_identity_attach" and run_grant and run_grant != grant_id:
+                if run_grant.startswith("/subscriptions/") or "/roleAssignments/" in run_grant:
+                    delete_role_assignment(run_grant)
+                    detail = f"{detail} Removed Azure role assignment {run_grant}."
+            return detail
+        return "The Azure role assignment id was not on the map, so the live assignment was not changed."
     return "No live Graph write is mapped for this rule. The authorization is recorded."
 
 
 def _graph_delete(path: str) -> None:
+    _graph_write_request("DELETE", path)
+
+
+def _graph_post(path: str, body: dict) -> None:
+    _graph_write_request("POST", path, body)
+
+
+def _graph_write_request(method: str, path: str, body: dict | None = None) -> None:
+    import json
+
     from ztagent.connectors import _graph_token
 
     token = _graph_token()
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         "https://graph.microsoft.com/v1.0" + path,
-        headers={"Authorization": f"Bearer {token}"},
-        method="DELETE",
+        data=data,
+        headers=headers,
+        method=method,
     )
     try:
         urllib.request.urlopen(request, timeout=30).close()

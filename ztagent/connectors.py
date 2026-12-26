@@ -2,6 +2,8 @@
 
 The default source is the Contoso fixture. When ZT_GRAPH_TENANT, ZT_GRAPH_CLIENT_ID,
 and ZT_GRAPH_CLIENT_SECRET are set, the cartographer identity reads Microsoft Graph.
+When ZT_AZURE_CLIENT_ID and ZT_AZURE_CLIENT_SECRET are also set, the same map reads
+Azure hosts and RBAC, including assignments inherited from a subscription or resource group.
 """
 
 from __future__ import annotations
@@ -76,6 +78,10 @@ def read_estate() -> MappedEstate:
         graph = _read_graph()
         source = "microsoft-graph"
         alerts: tuple[Alert, ...] = ()
+        from ztagent.azure import azure_configured, read_azure
+
+        if azure_configured():
+            read_azure(graph)
     else:
         graph = contoso()
         source = "contoso-fixture"
@@ -139,8 +145,11 @@ def _read_graph() -> TrustGraph:
         )
         principal_id = str(item["id"])
         scope, host_id = (None, None)
+        identity_resource_id = None
         if kind == PrincipalKind.WORKLOAD:
-            scope, host_id = managed_identity_link(item.get("alternativeNames") or [])
+            names = item.get("alternativeNames") or []
+            scope, host_id = managed_identity_link(names)
+            identity_resource_id = managed_identity_resource(names)
             if host_id and host_id not in graph.resources:
                 graph.add_resource(
                     Resource(
@@ -156,21 +165,30 @@ def _read_graph() -> TrustGraph:
                 name=str(item.get("displayName") or principal_id),
                 kind=kind,
                 host_resource_id=host_id,
+                host_resource_ids=(host_id,) if host_id else (),
                 identity_scope=scope,
+                identity_resource_id=identity_resource_id,
                 rbac_read=kind != PrincipalKind.WORKLOAD,
             )
         )
+        owner_ids: list[str] = []
         for owner in _graph_list(token, f"/servicePrincipals/{principal_id}/owners?$select=id"):
             owner_id = str(owner.get("id", ""))
-            if owner_id in graph.principals:
-                current = graph.principals[principal_id]
-                graph.principals[principal_id] = replace(current, owner_id=owner_id)
-                break
+            if owner_id in graph.principals and owner_id not in owner_ids:
+                owner_ids.append(owner_id)
+        if owner_ids:
+            current = graph.principals[principal_id]
+            graph.principals[principal_id] = replace(
+                current,
+                owner_id=owner_ids[0],
+                owner_ids=tuple(owner_ids),
+            )
     _read_app_roles(graph, token)
     return graph
 
 
 def _read_app_roles(graph: TrustGraph, token: str) -> None:
+    role_names: dict[str, dict[str, str]] = {}
     for principal in list(graph.principals.values()):
         if principal.kind not in {PrincipalKind.SERVICE_PRINCIPAL, PrincipalKind.WORKLOAD}:
             continue
@@ -188,16 +206,42 @@ def _read_app_roles(graph: TrustGraph, token: str) -> None:
             grant_id = str(assignment.get("id", ""))
             if not grant_id or grant_id in graph.grants:
                 continue
+            role_id = str(assignment.get("appRoleId") or "")
+            permission = app_role_permission(role_id, _app_roles_for(token, resource_id, role_names))
             graph.add_grant(
                 Grant(
                     grant_id,
                     principal.id,
                     resource_id,
-                    str(assignment.get("appRoleId") or "AppRole"),
+                    permission,
                     Mechanism.OAUTH_CONSENT,
                     standing=True,
                 )
             )
+
+
+def app_role_permission(role_id: str, roles: dict[str, str]) -> str:
+    """Return the app role value, such as Files.Read.Selected, when the map read it."""
+
+    if role_id and role_id in roles and roles[role_id]:
+        return roles[role_id]
+    return role_id or "AppRole"
+
+
+def _app_roles_for(token: str, resource_id: str, cache: dict[str, dict[str, str]]) -> dict[str, str]:
+    if resource_id in cache:
+        return cache[resource_id]
+    found: dict[str, str] = {}
+    try:
+        payload = _graph_get(token, f"/servicePrincipals/{resource_id}?$select=appRoles")
+    except ConnectorError:
+        cache[resource_id] = found
+        return found
+    for role in payload.get("appRoles") or []:
+        if isinstance(role, dict) and role.get("id"):
+            found[str(role["id"])] = str(role.get("value") or role.get("displayName") or "")
+    cache[resource_id] = found
+    return found
 
 
 def managed_identity_link(alternative_names: list) -> tuple[str | None, str | None]:
@@ -229,6 +273,15 @@ def managed_identity_link(alternative_names: list) -> tuple[str | None, str | No
     return None, None
 
 
+def managed_identity_resource(alternative_names: list) -> str | None:
+    """Return the user-assigned identity resource id when alternativeNames names it."""
+
+    for name in (str(item) for item in alternative_names):
+        if "/providers/Microsoft.ManagedIdentity/" in name:
+            return name
+    return None
+
+
 def _graph_token() -> str:
     tenant = os.environ["ZT_GRAPH_TENANT"]
     body = urllib.parse.urlencode(
@@ -253,6 +306,19 @@ def _graph_token() -> str:
     if not token:
         raise ConnectorError("Graph token response had no access token")
     return str(token)
+
+
+def _graph_get(token: str, path: str) -> dict:
+    request = urllib.request.Request(
+        "https://graph.microsoft.com/v1.0" + path,
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.load(response)
+    except urllib.error.URLError as exc:
+        raise ConnectorError(f"Graph read failed for {path}: {exc}") from exc
+    return payload if isinstance(payload, dict) else {}
 
 
 def _graph_list(token: str, path: str) -> list[dict]:

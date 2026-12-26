@@ -45,6 +45,9 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 host_resource_id=item.get("host_resource_id"),
                 identity_scope=item.get("identity_scope"),
                 rbac_read=bool(item.get("rbac_read", True)),
+                owner_ids=tuple(str(owner) for owner in item.get("owner_ids") or ()),
+                host_resource_ids=tuple(str(host) for host in item.get("host_resource_ids") or ()),
+                identity_resource_id=item.get("identity_resource_id"),
             )
         )
     for item in raw.get("resources", []):
@@ -55,6 +58,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 kind=ResourceKind(str(item["kind"])),
                 sensitivity=Sensitivity(str(item["sensitivity"])),
                 owner_id=item.get("owner_id"),
+                parent_id=item.get("parent_id"),
             )
         )
     for item in raw.get("grants", []):
@@ -107,6 +111,9 @@ def _principal(item: Principal) -> dict[str, Any]:
         "host_resource_id": item.host_resource_id,
         "identity_scope": item.identity_scope,
         "rbac_read": item.rbac_read,
+        "owner_ids": list(item.owner_ids),
+        "host_resource_ids": list(item.host_resource_ids),
+        "identity_resource_id": item.identity_resource_id,
     }
 
 
@@ -117,6 +124,7 @@ def _resource(item: Resource) -> dict[str, Any]:
         "kind": item.kind.value,
         "sensitivity": item.sensitivity.value,
         "owner_id": item.owner_id,
+        "parent_id": item.parent_id,
     }
 
 

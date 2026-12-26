@@ -90,6 +90,9 @@ class Principal:
     host_resource_id: str | None = None
     identity_scope: str | None = None
     rbac_read: bool = True
+    owner_ids: tuple[str, ...] = ()
+    host_resource_ids: tuple[str, ...] = ()
+    identity_resource_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,7 @@ class Resource:
     kind: ResourceKind
     sensitivity: Sensitivity
     owner_id: str | None = None
+    parent_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -240,6 +244,42 @@ class TrustGraph:
             return self.principals[principal_id]
         except KeyError as exc:
             raise KeyError(f"unknown principal {principal_id}") from exc
+
+    def owners_of(self, principal: Principal) -> tuple[str, ...]:
+        if principal.owner_ids:
+            return principal.owner_ids
+        if principal.owner_id:
+            return (principal.owner_id,)
+        return ()
+
+    def hosts_of(self, principal: Principal) -> tuple[str, ...]:
+        if principal.host_resource_ids:
+            return principal.host_resource_ids
+        if principal.host_resource_id:
+            return (principal.host_resource_id,)
+        return ()
+
+    def covers(self, grant_resource_id: str, host_id: str) -> bool:
+        """True when a grant on grant_resource_id reaches the host, including inheritance."""
+
+        if grant_resource_id == host_id:
+            return True
+        host = self.resources.get(host_id)
+        grant_resource = self.resources.get(grant_resource_id)
+        if host is not None and grant_resource is not None:
+            current = host
+            seen: set[str] = set()
+            while current.parent_id and current.parent_id not in seen:
+                if current.parent_id == grant_resource_id:
+                    return True
+                seen.add(current.parent_id)
+                parent = self.resources.get(current.parent_id)
+                if parent is None:
+                    break
+                current = parent
+        host_key = host_id.lower().rstrip("/")
+        grant_key = grant_resource_id.lower().rstrip("/")
+        return bool(grant_key) and host_key.startswith(grant_key + "/")
 
     def resource(self, resource_id: str) -> Resource:
         try:

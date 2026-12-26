@@ -18,7 +18,7 @@ from ztagent.models import (
     TrustGraph,
 )
 from ztagent.policy import is_privileged
-from ztagent.rules import evaluate
+from ztagent.rules import evaluate, unread_host_hides_run_grant
 from ztagent.score import score_managed_identity_use, score_owner_credential, score_path
 from ztagent.sideeffects import side_effects
 
@@ -48,6 +48,7 @@ def assess(graph: TrustGraph) -> Assessment:
         if packet.rule_id
         in {
             "managed_identity_use",
+            "managed_identity_attach",
             "managed_identity_host_unread",
             "managed_identity_rbac_unread",
         }
@@ -57,6 +58,8 @@ def assess(graph: TrustGraph) -> Assessment:
     clear: list[ClearPath] = []
     for grant in sorted(graph.grants.values(), key=lambda item: item.id):
         if grant.id in flagged_grants or grant.principal_id in flagged_principals:
+            continue
+        if unread_host_hides_run_grant(graph, grant):
             continue
         principal = graph.principal(grant.principal_id)
         resource = graph.resource(grant.resource_id)
@@ -122,12 +125,14 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
         resource = hit.resource if hit.resource is not None else graph.resource(grant.resource_id)
         scored = score_owner_credential(hit.principal, owned, grant, resource)
         subject = f"{hit.principal.id}:{owned.id}"
-    elif hit.rule_id == "managed_identity_use":
+    elif hit.rule_id in {"managed_identity_use", "managed_identity_attach"}:
         identity = graph.principal(hit.evidence["identity_id"])
         data_grant = graph.grants[hit.evidence["data_grant_id"]]
-        host_grant = _require_grant(hit)
+        host_grant = graph.grants.get(hit.evidence.get("host_grant_id", "")) or _require_grant(hit)
         resource = hit.resource if hit.resource is not None else graph.resource(data_grant.resource_id)
-        scored = score_managed_identity_use(hit.principal, identity, data_grant, resource, host_grant)
+        scored = score_managed_identity_use(
+            hit.principal, identity, data_grant, resource, host_grant, hit.rule_id
+        )
         subject = f"{hit.principal.id}:{identity.id}"
     else:
         scored = score_path(hit.principal, hit.grant, hit.resource, hit.rule_id)
@@ -144,6 +149,7 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
             in {
                 "owner_can_add_credential",
                 "managed_identity_use",
+                "managed_identity_attach",
                 "managed_identity_host_unread",
                 "managed_identity_rbac_unread",
             }
