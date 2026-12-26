@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ztagent.agents import authorize_task, sync_ledger
-from ztagent.azure import assignment_grant, hosts_from_resource_graph, parent_scopes
+from ztagent.azure import assignment_grant, assignment_principal_type, hosts_from_resource_graph, parent_scopes
 from ztagent.connectors import app_role_permission, managed_identity_link, managed_identity_resource, read_estate
 from ztagent.estate import latest_graph
 from ztagent.identities import IDENTITIES, charter_violations
@@ -139,6 +139,10 @@ class ConnectorTests(unittest.TestCase):
         self.assertIsNotNone(grant)
         self.assertEqual(grant.permission, "Contributor")
         self.assertEqual(grant.resource_id, "/subscriptions/sub")
+        self.assertEqual(
+            assignment_principal_type({"properties": {"principalType": "Group"}}),
+            "Group",
+        )
 
     def test_agent_identities_have_no_standing_admin(self) -> None:
         graph = read_estate().graph

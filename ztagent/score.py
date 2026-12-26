@@ -37,6 +37,7 @@ KIND_POINTS = {
     PrincipalKind.GUEST: 16,
     PrincipalKind.WORKLOAD: 12,
     PrincipalKind.DEVICE: 10,
+    PrincipalKind.GROUP: 14,
     PrincipalKind.HUMAN: 8,
 }
 
@@ -68,6 +69,7 @@ RULE_POINTS = {
     "managed_identity_attach": 6,
     "managed_identity_host_unread": 6,
     "managed_identity_rbac_unread": 6,
+    "managed_identity_group_unread": 6,
 }
 
 # Device health is a human, guest, device, and workload control.

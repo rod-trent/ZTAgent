@@ -13,6 +13,7 @@ class PrincipalKind(str, Enum):
     WORKLOAD = "workload"
     AI_AGENT = "ai_agent"
     DEVICE = "device"
+    GROUP = "group"
 
 
 class ResourceKind(str, Enum):
@@ -93,6 +94,7 @@ class Principal:
     owner_ids: tuple[str, ...] = ()
     host_resource_ids: tuple[str, ...] = ()
     identity_resource_id: str | None = None
+    members_read: bool = True
 
 
 @dataclass(frozen=True)

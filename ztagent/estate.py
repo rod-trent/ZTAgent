@@ -48,6 +48,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 owner_ids=tuple(str(owner) for owner in item.get("owner_ids") or ()),
                 host_resource_ids=tuple(str(host) for host in item.get("host_resource_ids") or ()),
                 identity_resource_id=item.get("identity_resource_id"),
+                members_read=bool(item.get("members_read", True)),
             )
         )
     for item in raw.get("resources", []):
@@ -114,6 +115,7 @@ def _principal(item: Principal) -> dict[str, Any]:
         "owner_ids": list(item.owner_ids),
         "host_resource_ids": list(item.host_resource_ids),
         "identity_resource_id": item.identity_resource_id,
+        "members_read": item.members_read,
     }
 
 

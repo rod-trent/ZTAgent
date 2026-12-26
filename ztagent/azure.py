@@ -14,7 +14,7 @@ import urllib.request
 from dataclasses import replace
 
 from ztagent.connectors import ConnectorError
-from ztagent.models import Grant, Mechanism, PrincipalKind, Resource, ResourceKind, Sensitivity, TrustGraph
+from ztagent.models import Grant, Mechanism, Principal, PrincipalKind, Resource, ResourceKind, Sensitivity, TrustGraph
 
 ARM = "https://management.azure.com"
 
@@ -73,6 +73,13 @@ def hosts_from_resource_graph(identity_resource_id: str, resources: list[dict]) 
     """Return Azure resource ids whose user-assigned identities include this identity."""
 
     return _hosts_for_user_identity(identity_resource_id, resources)
+
+
+def assignment_principal_type(assignment: dict) -> str:
+    """Return the Azure principal type, such as User, Group, or ServicePrincipal."""
+
+    properties = assignment.get("properties") if isinstance(assignment.get("properties"), dict) else assignment
+    return str(properties.get("principalType") or "")
 
 
 def assignment_grant(assignment: dict, role_name: str) -> Grant | None:
@@ -152,8 +159,20 @@ def _add_assignment(graph: TrustGraph, token: str, assignment: dict, role_names:
         role_name = _role_name(token, definition)
         role_names[definition] = role_name
     grant = assignment_grant(assignment, role_name or "")
-    if grant is None or grant.principal_id not in graph.principals:
+    if grant is None:
         return
+    if grant.principal_id not in graph.principals:
+        principal_type = assignment_principal_type(assignment).lower()
+        if principal_type not in {"group", "foreigngroup"}:
+            return
+        graph.add_principal(
+            Principal(
+                id=grant.principal_id,
+                name=grant.principal_id,
+                kind=PrincipalKind.GROUP,
+                members_read=False,
+            )
+        )
     _ensure_resource(graph, grant.resource_id, grant.resource_id.rsplit("/", 1)[-1])
     _ensure_parents(graph, grant.resource_id)
     if grant.id not in graph.grants:

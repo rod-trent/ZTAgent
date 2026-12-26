@@ -51,6 +51,7 @@ def assess(graph: TrustGraph) -> Assessment:
             "managed_identity_attach",
             "managed_identity_host_unread",
             "managed_identity_rbac_unread",
+            "managed_identity_group_unread",
         }
         else packet.principal_id
         for packet in packets
@@ -134,6 +135,12 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
             hit.principal, identity, data_grant, resource, host_grant, hit.rule_id
         )
         subject = f"{hit.principal.id}:{identity.id}"
+    elif hit.rule_id == "managed_identity_group_unread":
+        identity = graph.principal(hit.evidence["identity_id"])
+        grant = _require_grant(hit)
+        resource = hit.resource if hit.resource is not None else graph.resource(grant.resource_id)
+        scored = score_path(hit.principal, grant, resource, hit.rule_id)
+        subject = f"{grant.id}:{identity.id}"
     else:
         scored = score_path(hit.principal, hit.grant, hit.resource, hit.rule_id)
         subject = hit.principal.id if hit.scope == "principal" else _require_grant(hit).id
@@ -152,6 +159,7 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
                 "managed_identity_attach",
                 "managed_identity_host_unread",
                 "managed_identity_rbac_unread",
+                "managed_identity_group_unread",
             }
             else ai_reachable(hit.principal, hit.grant, hit.resource)
         ),

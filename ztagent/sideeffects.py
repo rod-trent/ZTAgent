@@ -40,14 +40,19 @@ def side_effects(graph: TrustGraph, packet: DecisionPacket, rank) -> SideEffects
     closes = tuple(sorted(packet_id for packet_id in before if packet_id not in later))
     opens = tuple(sorted(packet_id for packet_id in later if packet_id not in before))
     if (
-        packet.rule_id in {"managed_identity_host_unread", "managed_identity_rbac_unread"}
+        packet.rule_id
+        in {
+            "managed_identity_host_unread",
+            "managed_identity_rbac_unread",
+            "managed_identity_group_unread",
+        }
         and packet.id in later
     ):
         return SideEffects(
             closes,
             opens,
             (),
-            "The finding stays until the map reads the Azure resource or the RBAC assignment.",
+            "The finding stays until the map reads the Azure resource, the RBAC assignment, or the group membership.",
         )
     deltas = tuple(
         ScoreDelta(packet_id, before[packet_id], later[packet_id])
@@ -80,7 +85,11 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
                 owner_ids=remaining,
                 sponsor_id=sponsor,
             )
-    elif rule in {"managed_identity_host_unread", "managed_identity_rbac_unread"}:
+    elif rule in {
+        "managed_identity_host_unread",
+        "managed_identity_rbac_unread",
+        "managed_identity_group_unread",
+    }:
         return copy
     elif rule in {"managed_identity_use", "managed_identity_attach"} and packet.grant_id:
         grant = copy.grants.get(packet.grant_id)

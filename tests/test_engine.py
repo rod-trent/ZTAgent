@@ -221,6 +221,44 @@ class CharterTests(unittest.TestCase):
         self.assertEqual(packet.evidence.get("inherited"), "true")
         self.assertIn("reaches", packet.summary)
 
+    def test_a_group_contributor_assignment_stays_a_finding(self) -> None:
+        graph = contoso()
+        graph.grants.pop("g-ada-etl-host")
+        graph.add_principal(
+            Principal(
+                id="g-ops",
+                name="g-ops",
+                kind=PrincipalKind.GROUP,
+                members_read=False,
+            )
+        )
+        graph.add_grant(
+            Grant(
+                "g-ops-etl-host",
+                "g-ops",
+                "r-etl-host",
+                "Contributor",
+                Mechanism.GROUP,
+                standing=True,
+            )
+        )
+        result = assess(graph)
+        packets = {item.id: item for item in result.packets}
+        self.assertNotIn("managed_identity_use:p-ada:p-etl", packets)
+        finding = packets["managed_identity_group_unread:g-ops-etl-host:p-etl"]
+        self.assertIn("Membership was not checked", finding.summary)
+        self.assertIn("Who benefits from it is not known yet", finding.summary)
+        clear = [path.grant_id for path in result.clear_paths]
+        self.assertNotIn("g-etl-ledger", clear)
+        self.assertNotIn("g-ops-etl-host", clear)
+
+        none = contoso()
+        none.grants.pop("g-ada-etl-host")
+        self.assertNotEqual(
+            [packet.id for packet in result.packets],
+            [packet.id for packet in assess(none).packets],
+        )
+
     def test_a_read_action_does_not_run_the_azure_resource(self) -> None:
         from dataclasses import replace
 

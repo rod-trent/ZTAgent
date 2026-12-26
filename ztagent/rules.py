@@ -107,6 +107,7 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         hits.extend(_owner_can_add_credential(graph, principal))
         hits.extend(_managed_identity_use(graph, principal))
         hits.extend(_managed_identity_attach(graph, principal))
+        hits.extend(_managed_identity_group_unread(graph, principal))
         unread = _managed_identity_unread(graph, principal)
         if unread is not None:
             hits.append(unread)
@@ -925,6 +926,16 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
                 notes.append(f"{principal.name}: the Azure resource was not read.")
         elif not principal.rbac_read:
             notes.append(f"{principal.name}: Azure RBAC on {hosts[0].name} was not read.")
+        for grant in graph.grants.values():
+            holder = graph.principals.get(grant.principal_id)
+            if holder is None or holder.kind != PrincipalKind.GROUP or holder.members_read:
+                continue
+            if not grant.standing or not can_run_azure_resource(grant.permission):
+                continue
+            if any(graph.covers(grant.resource_id, host.id) for host in hosts):
+                notes.append(
+                    f"{principal.name}: {grant.permission} is assigned to a group. Membership was not checked."
+                )
     return notes
 
 
@@ -1001,6 +1012,79 @@ def _managed_identity_unread(graph: TrustGraph, identity: Principal) -> RuleHit 
         resource=data_resource,
         evidence=evidence,
     )
+
+
+def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> list[RuleHit]:
+    """Keep a group assignment visible when membership has not been read."""
+
+    if identity.kind != PrincipalKind.WORKLOAD:
+        return []
+    hosts = [graph.resources[host_id] for host_id in graph_hosts(identity) if host_id in graph.resources]
+    if not hosts:
+        return []
+    data_grant = credential_grant(graph, identity)
+    if data_grant is None:
+        return []
+    data_resource = graph.resource(data_grant.resource_id)
+    capable = (
+        is_broad(data_grant.permission)
+        or is_privileged(data_grant.permission)
+        or data_resource.sensitivity in SENSITIVE
+    )
+    disposition = Disposition.APPROVE if capable else Disposition.WATCH
+    hits: list[RuleHit] = []
+    for grant in graph.grants.values():
+        holder = graph.principals.get(grant.principal_id)
+        if holder is None or holder.kind != PrincipalKind.GROUP or holder.members_read:
+            continue
+        if not grant.standing or not can_run_azure_resource(grant.permission):
+            continue
+        host = next((item for item in hosts if graph.covers(grant.resource_id, item.id)), None)
+        if host is None:
+            continue
+        assigned = graph.resource(grant.resource_id)
+        evidence = {
+            "identity_id": identity.id,
+            "identity_name": identity.name,
+            "group_id": holder.id,
+            "host_resource_id": host.id,
+            "host_grant_id": grant.id,
+            "data_grant_id": data_grant.id,
+            "data_permission": data_grant.permission,
+            "membership": "unchecked",
+        }
+        if not capable:
+            evidence["watch_because"] = "group_membership_unchecked"
+        else:
+            evidence["unread"] = "group_membership_unchecked"
+        hits.append(
+            _hit(
+                rule_id="managed_identity_group_unread",
+                scope="grant",
+                disposition=disposition,
+                title="Azure access is assigned to a group, and membership was not checked",
+                summary=(
+                    f"{grant.permission} on {assigned.name} is assigned to a group. "
+                    f"Membership was not checked. That assignment can reach {host.name}, "
+                    f"which runs {identity.name}. {identity.name} holds {data_grant.permission} on "
+                    f"{data_resource.name}. The assignment exists. Who benefits from it is not known yet."
+                ),
+                action=(
+                    f"Read the members of the group that holds {grant.permission} on {assigned.name}, "
+                    f"before treating {identity.name} as clear."
+                ),
+                impact=(
+                    f"group {holder.id} -> {host.name} -> {identity.name} -> {data_resource.name} "
+                    f"({data_resource.sensitivity.value}) via {data_grant.permission}"
+                ),
+                rollback="The finding stays until a later map reads the group membership.",
+                principal=holder,
+                grant=grant,
+                resource=data_resource,
+                evidence=evidence,
+            )
+        )
+    return hits
 
 
 def unread_host_hides_run_grant(graph: TrustGraph, grant: Grant) -> bool:
