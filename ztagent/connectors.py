@@ -128,18 +128,36 @@ def _read_graph() -> TrustGraph:
                 created_days_ago=0,
             )
         )
-    for item in _graph_list(token, "/servicePrincipals?$select=id,displayName,servicePrincipalType"):
+    for item in _graph_list(
+        token,
+        "/servicePrincipals?$select=id,displayName,servicePrincipalType,alternativeNames",
+    ):
         kind = (
             PrincipalKind.WORKLOAD
             if str(item.get("servicePrincipalType", "")) == "ManagedIdentity"
             else PrincipalKind.SERVICE_PRINCIPAL
         )
         principal_id = str(item["id"])
+        scope, host_id = (None, None)
+        if kind == PrincipalKind.WORKLOAD:
+            scope, host_id = managed_identity_link(item.get("alternativeNames") or [])
+            if host_id and host_id not in graph.resources:
+                graph.add_resource(
+                    Resource(
+                        host_id,
+                        host_id.rsplit("/", 1)[-1] or host_id,
+                        ResourceKind.APP,
+                        Sensitivity.MODERATE,
+                    )
+                )
         graph.add_principal(
             Principal(
                 id=principal_id,
                 name=str(item.get("displayName") or principal_id),
                 kind=kind,
+                host_resource_id=host_id,
+                identity_scope=scope,
+                rbac_read=kind != PrincipalKind.WORKLOAD,
             )
         )
         for owner in _graph_list(token, f"/servicePrincipals/{principal_id}/owners?$select=id"):
@@ -180,6 +198,35 @@ def _read_app_roles(graph: TrustGraph, token: str) -> None:
                     standing=True,
                 )
             )
+
+
+def managed_identity_link(alternative_names: list) -> tuple[str | None, str | None]:
+    """Return the identity scope and, for a system-assigned identity, its Azure resource.
+
+    alternativeNames carries isExplicit=False and the host resource id for a
+    system-assigned identity. A user-assigned identity carries isExplicit=True
+    and its own resource id. That id is the identity, not the resources that use it.
+    """
+
+    names = [str(item) for item in alternative_names]
+    explicit: bool | None = None
+    resource_id = None
+    for name in names:
+        if name == "isExplicit=True":
+            explicit = True
+        elif name == "isExplicit=False":
+            explicit = False
+        elif name.startswith("/subscriptions/"):
+            resource_id = name
+    if explicit is True or (
+        resource_id is not None and "/providers/Microsoft.ManagedIdentity/" in resource_id
+    ):
+        return "user", None
+    if resource_id:
+        return "system", resource_id
+    if explicit is False:
+        return "system", None
+    return None, None
 
 
 def _graph_token() -> str:

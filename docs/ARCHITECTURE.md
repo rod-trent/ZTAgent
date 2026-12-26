@@ -42,7 +42,7 @@ The connector sets `AccessException.expired`. The engine does not parse the expi
 
 Broad means a permission in the mail, file, site, and directory set in `policy.py`, or any permission ending in `.All`. `Mail.Read` is broad because an agent can copy the mailbox. `Files.Read.Selected` is not. Privileged directory roles are a separate list. Just-in-time assignment of those roles produces no standing-role packet. Ada Lopez and Chris Berg in the demo hold the same Global Administrator role. Only the standing assignment produces a packet.
 
-Ownership is an edge in both directions. The cartographer records who owns or sponsors each non-human. The assessor also ranks what a person can reach through an app they own: an owner of a service principal can add a credential and sign in as that app, without activating a directory role. A sponsor edge does not create that path. A managed identity service principal cannot be modified directly, and Azure manages its credentials. An owner cannot add a secret to it. When the map records the Azure resource that runs the identity, the assessor ranks a person who has standing write on that resource, because that write lets the person use the identity.
+Ownership is an edge in both directions. The cartographer records who owns or sponsors each non-human. The assessor also ranks what a person can reach through an app they own: an owner of a service principal can add a credential and sign in as that app, without activating a directory role. A sponsor edge does not create that path. A managed identity service principal cannot be modified directly, and Azure manages its credentials. An owner cannot add a secret to it. When the map records the Azure resource that runs the identity, the assessor ranks a person whose standing assignment can change or run that resource. Contributor can. Reader cannot. If a managed identity holds access and the map did not read the Azure resource, the assessor opens a finding and those grants stay off the clear list. If the resource is known and Azure RBAC was not read, the assessor opens a finding that says so. A system-assigned identity can name its Azure resource in the service principal `alternativeNames`. A user-assigned identity can sit on several resources, and Graph alone does not say who can attach it somewhere new.
 
 ## Score
 
@@ -74,7 +74,7 @@ The ranking stays in the log. A pending gap is checked again against the mapped 
 
 Rollback undoes the recommended action. It does not quietly substitute a stricter end state. Restoring a standing role restores the standing role.
 
-Clear paths are grants whose principal and grant produced no packet. In the demo that set is Ada's just-in-time Global Administrator and Ada's wiki read. Nightly ETL's own grant is narrow, and the separate finding is that Ada has standing write on the Azure resource that runs the managed identity.
+Clear paths are grants whose principal and grant produced no packet. In the demo that set is Ada's just-in-time Global Administrator and Ada's wiki read. Nightly ETL's own grant is narrow, and the separate finding is that Ada has standing Contributor on the Azure resource that runs the managed identity.
 
 ## Graph
 
@@ -96,7 +96,7 @@ python -m ztagent audit --json --agent assessor --after evt-0004
 
 `related_decisions` in `ztagent/auditlog.py` returns earlier grants and denials for a rule. A suggestion stores those event ids in `sources` when they already exist. The evidence agent cites the decision event for the record it asks to write.
 
-The cartographer reads the directory only after the map is authorized. The default source is the Contoso fixture. Microsoft Graph is read when `ZT_GRAPH_TENANT`, `ZT_GRAPH_CLIENT_ID`, and `ZT_GRAPH_CLIENT_SECRET` are set. Attestation and sensitivity labels are applied to that map. A confirmed alert is written as its own event, and the enforcer suggests from that event.
+The cartographer reads the directory only after the map is authorized. The default source is the Contoso fixture. Microsoft Graph is read when `ZT_GRAPH_TENANT`, `ZT_GRAPH_CLIENT_ID`, and `ZT_GRAPH_CLIENT_SECRET` are set. The Graph map reads `alternativeNames` and records the Azure resource for a system-assigned identity. It does not read Azure RBAC. The map acceptance says when the Azure resource or the RBAC assignment was not read. Attestation and sensitivity labels are applied to that map. A confirmed alert is written as its own event, and the enforcer suggests from that event.
 
 An accepted gap sets `applied` to true after the owning agent applies the authorized change. The change applied is the finding on the current estate. A full-task grant covers later tasks of that agent, and each of those tasks is applied the same way. The write names the agent's workload identity. Each identity has a sponsor, a narrow scope, and no standing administrator role. If the finding closed after the ranking, the task is retired and `applied` stays false.
 

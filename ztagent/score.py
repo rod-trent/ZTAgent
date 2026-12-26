@@ -65,6 +65,8 @@ RULE_POINTS = {
     "unattested_sensitive_access": 6,
     "owner_can_add_credential": 10,
     "managed_identity_use": 6,
+    "managed_identity_host_unread": 6,
+    "managed_identity_rbac_unread": 6,
 }
 
 # Device health is a human, guest, device, and workload control.

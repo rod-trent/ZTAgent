@@ -45,7 +45,12 @@ def assess(graph: TrustGraph) -> Assessment:
         packet.evidence.get("owned_id", packet.principal_id)
         if packet.rule_id == "owner_can_add_credential"
         else packet.evidence.get("identity_id", packet.principal_id)
-        if packet.rule_id == "managed_identity_use"
+        if packet.rule_id
+        in {
+            "managed_identity_use",
+            "managed_identity_host_unread",
+            "managed_identity_rbac_unread",
+        }
         else packet.principal_id
         for packet in packets
     }
@@ -135,7 +140,13 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
         factors=scored.factors,
         ai_reachable=(
             True
-            if hit.rule_id in {"owner_can_add_credential", "managed_identity_use"}
+            if hit.rule_id
+            in {
+                "owner_can_add_credential",
+                "managed_identity_use",
+                "managed_identity_host_unread",
+                "managed_identity_rbac_unread",
+            }
             else ai_reachable(hit.principal, hit.grant, hit.resource)
         ),
         title=hit.title,

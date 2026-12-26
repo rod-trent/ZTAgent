@@ -22,6 +22,7 @@ from ztagent.connectors import ConnectorError, read_estate
 from ztagent.demo import contoso
 from ztagent.engine import assess
 from ztagent.estate import graph_from_dict, graph_to_dict, latest_graph
+from ztagent.rules import map_read_gaps
 from ztagent.models import DecisionPacket, TrustGraph
 from ztagent.writeback import WriteBackError, apply_authorized
 
@@ -43,6 +44,7 @@ AGENT_TASK = {
 
 MAP_ID = "cartographer:map"
 RANK_ID = "assessor:rank"
+UNREAD_RULES = frozenset({"managed_identity_host_unread", "managed_identity_rbac_unread"})
 
 Clock = Callable[[], str]
 
@@ -298,7 +300,33 @@ def packet_authorization(state: LogState) -> dict[str, TaskView]:
         current = found.get(item.packet_id)
         if current is None or _occurrence_precedes(current, item, records):
             found[item.packet_id] = item
+    current_packets = _current_packets(state)
+    for packet_id, item in list(found.items()):
+        if item.rule_id in UNREAD_RULES and packet_id in current_packets and item.status == "authorized":
+            found[packet_id] = replace_status(item, "pending")
     return found
+
+
+def replace_status(item: TaskView, status: str) -> TaskView:
+    return TaskView(
+        id=item.id,
+        agent=item.agent,
+        task=item.task,
+        summary=item.summary,
+        action=item.action,
+        rollback=item.rollback,
+        recommendation=item.recommendation,
+        score=item.score,
+        status=status,
+        sources=item.sources,
+        related=item.related,
+        decided_by=item.decided_by,
+        via=item.via,
+        packet_id=item.packet_id,
+        rule_id=item.rule_id,
+        side_effects=item.side_effects,
+        assumption_note=item.assumption_note,
+    )
 
 
 def _occurrence_precedes(earlier: TaskView, later: TaskView, records: dict[str, TaskRecord]) -> bool:
@@ -587,6 +615,8 @@ def _missing_suggestions(graph: TrustGraph, state: LogState) -> list[dict[str, A
         for packet in assess(graph).packets:
             if _open_occurrence(state, packet.id):
                 continue
+            if packet.rule_id in UNREAD_RULES and _unread_still_acknowledged(state, packet.id):
+                continue
             owner = owner_for(packet)
             request_id, occurrence = _next_gap_request(owner, packet.id, state)
             specs.append(
@@ -702,6 +732,13 @@ def _gap_suggestion(
     )
 
 
+def _unread_still_acknowledged(state: LogState, packet_id: str) -> bool:
+    """True when a person already saw this unread map gap and it has not left."""
+
+    latest = _earlier_occurrence(state, packet_id)
+    return latest is not None and latest.id in state.accepted and latest.rule_id in UNREAD_RULES
+
+
 def _open_occurrence(state: LogState, packet_id: str) -> bool:
     """True when this packet already has a request that is still waiting or denied."""
 
@@ -810,6 +847,9 @@ def _acceptance(
             f"{len(graph.resources)} resources, {len(graph.grants)} paths, "
             f"{_edge_count(graph)} ownership and sponsor edges. Source: {source}."
         )
+        gaps = map_read_gaps(graph)
+        if gaps:
+            message = f"{message} {' '.join(gaps)}"
         data.update(
             {
                 "estate": graph.name,
@@ -831,7 +871,27 @@ def _acceptance(
     elif record.rule_id:
         source = _map_source(state)
         current = None if record.rule_id == "token_theft" else _packet_on_estate(graph, record.packet_id)
-        if record.rule_id != "token_theft" and current is None:
+        if record.rule_id in UNREAD_RULES and current is not None:
+            message = (
+                f"Accepted {record.id}. The map still has not read the Azure resource "
+                "or the RBAC assignment. The finding stays on the ranking."
+            )
+            data.update(
+                {
+                    "applied": False,
+                    "action": current.action,
+                    "rollback": current.rollback,
+                    "summary": current.summary,
+                    "rule_id": record.rule_id,
+                    "recommendation": current.disposition.value,
+                    "score": current.score,
+                    "side_effects": _side_effect_source(current),
+                    "graph": graph_to_dict(graph),
+                    "identity": record.agent,
+                    "assumptions_hold": False,
+                }
+            )
+        elif record.rule_id != "token_theft" and current is None:
             message = (
                 f"Accepted {record.id}. The finding is no longer on the mapped estate. "
                 "The change was not applied. The original ranking stays in the log."

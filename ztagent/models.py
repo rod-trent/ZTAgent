@@ -88,6 +88,8 @@ class Principal:
     last_used_days: int | None = None
     created_days_ago: int = 0
     host_resource_id: str | None = None
+    identity_scope: str | None = None
+    rbac_read: bool = True
 
 
 @dataclass(frozen=True)

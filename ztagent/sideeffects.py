@@ -39,6 +39,16 @@ def side_effects(graph: TrustGraph, packet: DecisionPacket, rank) -> SideEffects
     later = {item.id: item.score for item in rank(after)}
     closes = tuple(sorted(packet_id for packet_id in before if packet_id not in later))
     opens = tuple(sorted(packet_id for packet_id in later if packet_id not in before))
+    if (
+        packet.rule_id in {"managed_identity_host_unread", "managed_identity_rbac_unread"}
+        and packet.id in later
+    ):
+        return SideEffects(
+            closes,
+            opens,
+            (),
+            "The finding stays until the map reads the Azure resource or the RBAC assignment.",
+        )
     deltas = tuple(
         ScoreDelta(packet_id, before[packet_id], later[packet_id])
         for packet_id in sorted(before)
@@ -60,6 +70,8 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
             if owned.kind == PrincipalKind.AI_AGENT and sponsor is None:
                 sponsor = packet.principal_id
             copy.principals[owned.id] = replace(owned, owner_id=None, sponsor_id=sponsor)
+    elif rule in {"managed_identity_host_unread", "managed_identity_rbac_unread"}:
+        return copy
     elif rule == "managed_identity_use" and packet.grant_id:
         grant = copy.grants.get(packet.grant_id)
         if grant is not None:

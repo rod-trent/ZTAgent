@@ -184,6 +184,43 @@ class CharterTests(unittest.TestCase):
         self.assertEqual(pilot.side_effects.opens, ())
         self.assertIn("unowned_principal:p-pilot", pilot.side_effects.closes)
 
+    def test_a_missing_managed_identity_host_is_not_a_clear_path(self) -> None:
+        from dataclasses import replace
+
+        graph = contoso()
+        etl = graph.principal("p-etl")
+        graph.principals[etl.id] = replace(etl, host_resource_id=None)
+        result = assess(graph)
+        packets = {item.id: item for item in result.packets}
+        self.assertNotIn("managed_identity_use:p-ada:p-etl", packets)
+        finding = packets["managed_identity_host_unread:p-etl"]
+        self.assertIn("did not read the Azure resource", finding.summary)
+        clear = [path.grant_id for path in result.clear_paths]
+        self.assertNotIn("g-etl-ledger", clear)
+        self.assertEqual(clear, ["g-ada-etl-host", "g-ada-ga", "g-ada-wiki"])
+
+    def test_unread_azure_rbac_stays_a_finding(self) -> None:
+        from dataclasses import replace
+
+        graph = contoso()
+        etl = graph.principal("p-etl")
+        graph.principals[etl.id] = replace(etl, rbac_read=False)
+        result = assess(graph)
+        packets = {item.id: item for item in result.packets}
+        finding = packets["managed_identity_rbac_unread:p-etl"]
+        self.assertIn("did not read who can write", finding.summary)
+        self.assertNotIn("g-etl-ledger", [path.grant_id for path in result.clear_paths])
+
+    def test_reader_on_the_azure_resource_does_not_use_the_identity(self) -> None:
+        from dataclasses import replace
+
+        graph = contoso()
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, permission="Reader")
+        packets = {item.id: item for item in assess(graph).packets}
+        self.assertNotIn("managed_identity_use:p-ada:p-etl", packets)
+        self.assertNotIn("managed_identity_host_unread:p-etl", packets)
+
     def test_managed_identity_is_ranked_by_the_azure_resource(self) -> None:
         packets = {item.id: item for item in assess(contoso()).packets}
         self.assertNotIn("owner_can_add_credential:p-ada:p-etl", packets)

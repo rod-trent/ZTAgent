@@ -108,6 +108,9 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         if credential is not None:
             hits.append(credential)
         hits.extend(_managed_identity_use(graph, principal))
+        unread = _managed_identity_unread(graph, principal)
+        if unread is not None:
+            hits.append(unread)
     return hits
 
 
@@ -678,6 +681,8 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
     for grant in graph.grants.values():
         if grant.resource_id != host.id or not grant.standing:
             continue
+        if not can_run_azure_resource(grant.permission):
+            continue
         person = graph.principals.get(grant.principal_id)
         if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
             continue
@@ -722,3 +727,121 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
             )
         )
     return hits
+
+
+RUN_ROLES = frozenset(
+    {
+        "Owner",
+        "Contributor",
+        "Virtual Machine Contributor",
+        "Website Contributor",
+    }
+)
+
+
+def can_run_azure_resource(permission: str) -> bool:
+    """True when the Azure assignment can change or run the resource.
+
+    Reader is */read. It does not let a person change what runs on the resource,
+    and it does not let that person use a managed identity hosted there.
+    """
+
+    if permission in RUN_ROLES or permission.endswith("Contributor"):
+        return True
+    if permission.endswith("/write") or "/write" in permission:
+        return True
+    return permission.endswith("/action")
+
+
+def map_read_gaps(graph: TrustGraph) -> list[str]:
+    """What the map still has not read for a managed identity that holds access."""
+
+    notes: list[str] = []
+    for principal in graph.principals.values():
+        if principal.kind != PrincipalKind.WORKLOAD or credential_grant(graph, principal) is None:
+            continue
+        host = graph.resources.get(principal.host_resource_id or "")
+        if host is None:
+            if principal.identity_scope == "user":
+                notes.append(
+                    f"{principal.name}: the Azure resources that use this user-assigned identity were not read."
+                )
+            else:
+                notes.append(f"{principal.name}: the Azure resource was not read.")
+        elif not principal.rbac_read:
+            notes.append(f"{principal.name}: Azure RBAC on {host.name} was not read.")
+    return notes
+
+
+def _managed_identity_unread(graph: TrustGraph, identity: Principal) -> RuleHit | None:
+    if identity.kind != PrincipalKind.WORKLOAD:
+        return None
+    data_grant = credential_grant(graph, identity)
+    if data_grant is None:
+        return None
+    data_resource = graph.resource(data_grant.resource_id)
+    host = graph.resources.get(identity.host_resource_id or "")
+    capable = (
+        is_broad(data_grant.permission)
+        or is_privileged(data_grant.permission)
+        or data_resource.sensitivity in SENSITIVE
+    )
+    disposition = Disposition.APPROVE if capable else Disposition.WATCH
+    evidence = {
+        "identity_id": identity.id,
+        "data_grant_id": data_grant.id,
+        "data_permission": data_grant.permission,
+    }
+    if host is None:
+        if identity.identity_scope == "user":
+            summary = (
+                f"{identity.name} is a user-assigned managed identity and holds "
+                f"{data_grant.permission} on {data_resource.name}. The map did not read "
+                f"which Azure resources use it, or who can attach it to a resource where they can run code."
+            )
+            action = (
+                f"Read the Azure resources that use {identity.name}, and read who can assign "
+                f"that identity to another resource."
+            )
+        else:
+            summary = (
+                f"{identity.name} is a managed identity and holds {data_grant.permission} on "
+                f"{data_resource.name}. The map did not read the Azure resource that runs it."
+            )
+            action = f"Read the Azure resource that runs {identity.name}, and read who can write that resource."
+        evidence["watch_because" if not capable else "unread"] = "azure_resource_unread"
+        return _hit(
+            rule_id="managed_identity_host_unread",
+            scope="principal",
+            disposition=disposition,
+            title="Managed identity host was not read",
+            summary=summary,
+            action=action,
+            impact=f"{identity.name} -> {data_resource.name} ({data_resource.sensitivity.value})",
+            rollback="The finding stays until a later map reads the Azure resource.",
+            principal=identity,
+            grant=data_grant,
+            resource=data_resource,
+            evidence=evidence,
+        )
+    if identity.rbac_read:
+        return None
+    evidence["host_resource_id"] = host.id
+    evidence["watch_because" if not capable else "unread"] = "azure_rbac_unread"
+    return _hit(
+        rule_id="managed_identity_rbac_unread",
+        scope="principal",
+        disposition=disposition,
+        title="Azure RBAC for a managed identity was not read",
+        summary=(
+            f"{identity.name} runs on {host.name} and holds {data_grant.permission} on "
+            f"{data_resource.name}. The map did not read who can write {host.name}."
+        ),
+        action=f"Read the Azure RBAC assignments on {host.name} before treating {identity.name} as clear.",
+        impact=f"{host.name} -> {identity.name} -> {data_resource.name} ({data_resource.sensitivity.value})",
+        rollback="The finding stays until a later map reads the Azure RBAC assignments.",
+        principal=identity,
+        grant=data_grant,
+        resource=data_resource,
+        evidence=evidence,
+    )

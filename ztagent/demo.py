@@ -140,6 +140,8 @@ def contoso() -> TrustGraph:
             created_days_ago=100,
             last_used_days=1,
             host_resource_id="r-etl-host",
+            identity_scope="system",
+            rbac_read=True,
         )
     )
     graph.add_principal(

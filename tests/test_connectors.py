@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ztagent.agents import authorize_task, sync_ledger
-from ztagent.connectors import read_estate
+from ztagent.connectors import managed_identity_link, read_estate
 from ztagent.estate import latest_graph
 from ztagent.identities import IDENTITIES, charter_violations
 from ztagent.writeback import WriteBackError, apply_authorized
@@ -79,6 +79,21 @@ class ConnectorTests(unittest.TestCase):
         )
         self.assertTrue(accepted.data["applied"])
         self.assertIn("ZTAgent Registrar", accepted.message)
+
+    def test_system_assigned_alternative_names_name_the_azure_resource(self) -> None:
+        host = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/etl"
+        scope, found = managed_identity_link(["isExplicit=False", host])
+        self.assertEqual(scope, "system")
+        self.assertEqual(found, host)
+
+    def test_user_assigned_alternative_names_do_not_name_a_compute_host(self) -> None:
+        identity = (
+            "/subscriptions/sub/resourceGroups/rg/providers/"
+            "Microsoft.ManagedIdentity/userAssignedIdentities/etl"
+        )
+        scope, found = managed_identity_link(["isExplicit=True", identity])
+        self.assertEqual(scope, "user")
+        self.assertIsNone(found)
 
     def test_agent_identities_have_no_standing_admin(self) -> None:
         graph = read_estate().graph
