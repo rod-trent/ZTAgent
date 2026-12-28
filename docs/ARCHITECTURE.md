@@ -56,9 +56,12 @@ An authentication context is a label, and the grant keeps it in `activation_cont
 | --- | --- | --- |
 | `enforced` | An enabled policy applies to the person and asks for MFA, an authentication strength that satisfies MFA, a compliant or hybrid joined device, or a block | No |
 | `fallback` | No policy targets the context, so PIM requires MFA | No |
+| `avoidable` | Every policy that applies stops applying after a change the person can make without approval or MFA: joining a group it excludes, activating a role it excludes, or leaving the only group it includes | Yes |
 | `not_enforced` | Every policy that targets it is off, in report-only mode, leaves the person out, or asks only for something weaker, such as terms of use | Yes |
 | `unevaluated` | A policy depends on a condition, control, or membership the map cannot evaluate, such as sign-in risk or a trusted location | Yes |
 | `unread` | The policies were not read | Yes |
+
+A policy in report-only mode still targets the context, so PIM does not fall back to MFA and asks for nothing more. Julien Ly confirmed this on a lab tenant. `read_conditional_access` also reads who can change the groups an enabled policy names, and the map says so when it could not. It judges what a person can change about their own place in the policy, not what someone else could change for them.
 
 With `OR`, a policy counts as its weakest option. A policy scoped to a directory role does not apply through the role being activated, because the person does not hold it yet. When a group is eligible, each member is checked. Approval or MFA set in PIM keeps the grant clear whatever the context says. PIM can accept MFA from earlier in the session, and the clear list says so unless approval is required or the policy asks for a new sign-in every time.
 
@@ -117,7 +120,7 @@ Some grants can also assign application permissions on any API except Microsoft 
 
 A person in a restricted management unit is reached only by a role scoped to that unit or by federation. A role scoped to an administrative unit reaches only the people in it. Guests are left out, because their home tenant holds their sign-in. Three points come from reading Microsoft's documentation, not from a test. An eligible role is not listed as protecting a person, so only standing roles count. The documentation disagrees on whether an application with `User-PasswordProfile.ReadWrite.All` also needs a role, so the permission alone counts. The packet for a password reset says the map did not read whether the person's sign-in needs MFA.
 
-`permission_to_settings` ranks a grant that can remove the approval or MFA the clear list relies on: `RoleManagementPolicy.ReadWrite.Directory` for Entra roles, `RoleManagementPolicy.ReadWrite.AzureADGroup` for groups, and `Policy.ReadWrite.ConditionalAccess` or Conditional Access Administrator for an authentication context. The holder does not get the access. Whoever is eligible could then activate it without the check, so each role behind those settings leaves the clear list until the grant is gone. Conditional Access counts only when the context is the one guard on the role.
+`permission_to_settings` ranks a grant that can remove the approval or MFA the clear list relies on: `RoleManagementPolicy.ReadWrite.Directory` for Entra roles, `RoleManagementPolicy.ReadWrite.AzureADGroup` for groups, and `Policy.ReadWrite.ConditionalAccess` or Conditional Access Administrator for an authentication context. Whoever is eligible could then activate without the check, so each role behind those settings leaves the clear list until the grant is gone. When the holder is the one who is eligible, the packet says they can remove the check on their own access. An Azure role counts for the managed identity it can use or helps attach, even when that identity's access is narrow, and then the finding is a watch item. Conditional Access counts only when the context is the one guard on the role.
 
 A privileged role that has its own finding gets one of these as well when it reaches something on the map.
 

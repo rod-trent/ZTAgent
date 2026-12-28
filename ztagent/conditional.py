@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ztagent.groups import ANYONE, APPS, PEOPLE, has_active_person, ways_into
-from ztagent.models import AccessPolicy, Mechanism, Principal, PrincipalKind, TrustGraph
+from ztagent.groups import ANYONE, APPS, OWNER, PEOPLE, has_active_person, is_writer, ways_into
+from ztagent.models import AccessPolicy, Grant, Mechanism, Principal, PrincipalKind, TrustGraph
 
 ENTRA_ROLES_UNREAD = "Entra role assignments"
 
@@ -34,7 +34,7 @@ _CONDITION_WORDS = {
     "clientApplications": "client applications",
     "authenticationFlows": "authentication flows",
 }
-_WORST_FIRST = ("not_enforced", "unread", "unevaluated", "fallback", "enforced")
+_WORST_FIRST = ("not_enforced", "avoidable", "unread", "unevaluated", "fallback", "enforced")
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,7 @@ class ContextCheck:
 
     enforced: an enabled policy applies and asks for something strong.
     fallback: no policy targets the context, so PIM requires MFA.
+    avoidable: every policy that applies stops applying after a group or role change the person can make.
     not_enforced: policies target it, and none of them asks the person for anything strong.
     unevaluated: a policy may apply, and the map cannot tell.
     unread: the policies were not read.
@@ -54,6 +55,8 @@ class ContextCheck:
     earlier_sign_in: bool = False
     # True when MFA is all it asks for, so someone who can add an MFA method for the person can pass it.
     mfa_only: bool = False
+    # The grants that let the person step out of the policy.
+    way_out: tuple[str, ...] = ()
 
     @property
     def guards(self) -> bool:
@@ -95,6 +98,19 @@ def access_policy(raw: dict) -> AccessPolicy | None:
         every_time=bool(frequency.get("isEnabled"))
         and str(frequency.get("frequencyInterval") or "").lower() == "everytime",
         unevaluated=_narrowing(conditions),
+    )
+
+
+def policy_groups(policies: tuple[AccessPolicy, ...]) -> tuple[str, ...]:
+    """The groups that decide who an enabled policy applies to."""
+
+    return tuple(
+        dict.fromkeys(
+            group_id
+            for policy in policies
+            if policy.state.lower() == "enabled"
+            for group_id in (*policy.include_groups, *policy.exclude_groups)
+        )
     )
 
 
@@ -181,6 +197,12 @@ def _check(graph: TrustGraph, context: str, principal_id: str, holder: Principal
             unsure.append(f"{name} asks for {policy.asks}, which the map does not evaluate")
         else:
             enforced.append(policy)
+    ways_out = [(policy, _way_out(graph, policy, principal_id, holder)) for policy in enforced]
+    if enforced and all(way is not None for _, way in ways_out):
+        details = [f'the policy "{policy.name}" applies to {who}, but {way[0]}' for policy, way in ways_out]
+        steps = tuple(dict.fromkeys(item for _, way in ways_out for item in way[1]))
+        return ContextCheck("avoidable", _join(details), way_out=steps)
+    enforced = [policy for policy, way in ways_out if way is None]
     if enforced:
         best = next((policy for policy in enforced if policy.every_time), enforced[0])
         detail = f'the policy "{best.name}" asks for {best.asks}'
@@ -191,6 +213,58 @@ def _check(graph: TrustGraph, context: str, principal_id: str, holder: Principal
     if unsure:
         return ContextCheck("unevaluated", _join(unsure + reasons))
     return ContextCheck("not_enforced", _join(reasons))
+
+
+def _way_out(
+    graph: TrustGraph, policy: AccessPolicy, principal_id: str, holder: Principal | None
+) -> tuple[str, tuple[str, ...]] | None:
+    """How the person can stop the policy from applying to them, and the grants that let them, or None."""
+
+    if holder is None or holder.kind not in PEOPLE:
+        return None
+    for group_id in policy.exclude_groups:
+        steps = _open_steps(graph, group_id, principal_id)
+        if steps:
+            name = graph.principals[group_id].name
+            return f"they can get into the group {name}, which it excludes", tuple(step.id for step in steps)
+    excluded = {entra_role_resource(role) for role in policy.exclude_roles}
+    for grant in graph.grants.values():
+        if grant.resource_id in excluded and grant.principal_id == principal_id and grant.pim and _open(grant):
+            return f"they can activate {grant.permission}, which it excludes", (grant.id,)
+    if not policy.include_groups:
+        return None
+    others = (policy.include_users, (), policy.include_roles, policy.include_guests)
+    if _matches(graph, principal_id, holder, *others, excluding=False) is not False:
+        return None
+    # The policy applies only through these groups, so the person has to be able to leave each one.
+    inside = [item for item in policy.include_groups if _in_group(graph, principal_id, False, item)]
+    leave = [_open_steps(graph, item, principal_id, changes=True) for item in inside]
+    if not inside or not all(leave):
+        return None
+    names = _join([graph.principals[item].name for item in inside])
+    ids = tuple(step.id for steps in leave for step in steps)
+    return f"it applies only through {names}, and they can take themselves out of that", ids
+
+
+def _open_steps(graph: TrustGraph, group_id: str, person_id: str, changes: bool = False) -> tuple[Grant, ...]:
+    """The steps that take the person into the group with no approval, MFA, or context on the way.
+
+    With `changes`, only a way that can also take someone out counts: an owner, or a permission or role.
+    """
+
+    for person, steps in ways_into(graph, group_id):
+        if person.id != person_id or not steps or not all(_open(step) for step in steps):
+            continue
+        if not changes or steps[-1].permission == OWNER or is_writer(steps[-1]):
+            return steps
+    return ()
+
+
+def _open(grant: Grant) -> bool:
+    if grant.standing:
+        return True
+    guards = {"approval", "mfa", "authentication_context"}
+    return bool(grant.pim) and not (grant.activation_read and guards & set(grant.activation_controls))
 
 
 def _matches(
@@ -236,13 +310,14 @@ def _in_group(graph: TrustGraph, principal_id: str, group_holder: bool, group_id
         return True
     if group_holder:
         return None
+    # The person's own list comes first, because it still has a group they are in only by activation.
+    known = graph.memberships.get(principal_id)
+    if known is not None and group_id.lower() in {item.lower() for item in known}:
+        return True
     group = graph.principals.get(group_id)
     if group is not None and group.kind == PrincipalKind.GROUP and group.members_read:
         return principal_id in group.member_ids
-    known = graph.memberships.get(principal_id)
-    if known is None:
-        return None
-    return group_id.lower() in {item.lower() for item in known}
+    return None if known is None else False
 
 
 def _in_role(

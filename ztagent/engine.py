@@ -115,7 +115,7 @@ def _flagged_grants(graph: TrustGraph, packets: tuple[DecisionPacket, ...]) -> s
     for packet in packets:
         if packet.grant_id:
             found.add(packet.grant_id)
-        for name in ("group_step_ids", "also_grant_ids", "data_grant_id"):
+        for name in ("group_step_ids", "also_grant_ids", "data_grant_id", "way_out_ids"):
             found.update(item for item in packet.evidence.get(name, "").split(",") if item)
     for grant_id in list(found):
         grant = graph.grants.get(grant_id)

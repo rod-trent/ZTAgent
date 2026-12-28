@@ -15,6 +15,7 @@ from ztagent.engine import assess
 from ztagent.estate import graph_from_dict, graph_to_dict
 from ztagent.models import Grant, Mechanism, Principal, PrincipalKind, Resource, ResourceKind, Sensitivity, TrustGraph
 from ztagent.rules import map_read_gaps
+from ztagent.sideeffects import apply_fix
 
 USE = "managed_identity_use:p-ada:p-etl"
 GA = "62e90394-69f5-4237-9190-012177145e10"
@@ -170,6 +171,111 @@ class ContextTests(unittest.TestCase):
         self.assertIsNone(graph_from_dict(graph_to_dict(contoso())).access_policies)
 
 
+class WeakenedCheckTests(unittest.TestCase):
+    """Someone who can change the check does not have to pass it."""
+
+    CLEAR = "g-ada-etl-host"
+    SETTINGS = "permission_to_settings:g-ca"
+
+    def with_role(self, name, holder="p-ada", **fields):
+        graph = estate(policy())
+        graph.add_resource(Resource("entra-role/ca", name, ResourceKind.DIRECTORY_ROLE, Sensitivity.MODERATE))
+        graph.add_grant(Grant("g-ca", holder, "entra-role/ca", name, Mechanism.DIRECTORY_ROLE, **fields))
+        return graph
+
+    def ranked(self, graph):
+        result = assess(graph)
+        return {item.id: item for item in result.packets}, {path.grant_id for path in result.clear_paths}
+
+    def test_a_role_that_edits_the_policy_takes_the_holders_own_access_off_the_clear_list(self) -> None:
+        self.assertIn(self.CLEAR, self.ranked(estate(policy()))[1])
+        for name in ("Conditional Access Administrator", "Security Administrator"):
+            graph = self.with_role(name)
+            packets, clear = self.ranked(graph)
+            packet = packets[self.SETTINGS]
+            self.assertFalse({self.CLEAR, "g-ca"} & clear, name)
+            self.assertEqual(packet.title, "Person can weaken the check on their own access")
+            self.assertIn("so they can remove the check and then activate", packet.summary)
+            self.assertIn("Contributor on Nightly ETL Azure resource, which can use Nightly ETL", packet.summary)
+            self.assertNotIn("not get the access that way", packet.summary)
+            self.assertEqual(packet.evidence["own_grant_ids"], self.CLEAR)
+            packets, clear = self.ranked(apply_fix(graph, packet))
+            self.assertNotIn(self.SETTINGS, packets)
+            self.assertIn(self.CLEAR, clear)
+
+    def test_it_is_worth_what_the_identity_holds(self) -> None:
+        graph = self.with_role("Conditional Access Administrator")
+        self.assertEqual(self.ranked(graph)[0][self.SETTINGS].disposition.value, "watch")
+        ledger = graph.grants["g-etl-ledger"].resource_id
+        graph.resources[ledger] = replace(graph.resources[ledger], sensitivity=Sensitivity.CRITICAL)
+        packet = self.ranked(graph)[0][self.SETTINGS]
+        self.assertEqual(packet.disposition.value, "approve")
+        self.assertIn(("sensitivity:critical", 40), packet.factors)
+
+    def test_someone_else_with_the_role_does_not_get_the_access(self) -> None:
+        packets, clear = self.ranked(self.with_role("Conditional Access Administrator", "p-chris"))
+        self.assertIn("They do not get the access that way.", packets[self.SETTINGS].summary)
+        self.assertNotIn(self.CLEAR, clear)
+
+    def test_approval_on_either_role_closes_it(self) -> None:
+        graph = self.with_role("Conditional Access Administrator")
+        controls = ("approval", "authentication_context")
+        graph.grants[self.CLEAR] = replace(graph.grants[self.CLEAR], activation_controls=controls)
+        packets, _ = self.ranked(graph)
+        self.assertEqual(packets[self.SETTINGS].evidence["watch_because"], "no_mapped_guarded_access")
+        graph = self.with_role(
+            "Conditional Access Administrator",
+            standing=False,
+            pim="eligible",
+            activation_read=True,
+            activation_controls=("approval",),
+        )
+        packets, clear = self.ranked(graph)
+        self.assertNotIn(self.SETTINGS, packets)
+        self.assertIn(self.CLEAR, clear)
+
+    def grouped(self, users, access="Group owner", members=(), **fields):
+        graph = estate(policy(users=users))
+        graph.add_principal(Principal(id="bg", name="Break Glass", kind=PrincipalKind.GROUP, member_ids=members))
+        graph.add_resource(Resource("group/bg", "Break Glass", ResourceKind.GROUP, Sensitivity.MODERATE))
+        graph.add_grant(Grant("g-step", "p-ada", "group/bg", access, Mechanism.GROUP, **fields))
+        return graph
+
+    def test_a_person_who_can_join_an_excluded_group_is_ranked(self) -> None:
+        users = {"includeUsers": ["All"], "excludeGroups": ["bg"]}
+        eligible = {"standing": False, "pim": "eligible", "activation_read": True}
+        for access, fields, open_ in (
+            ("Group owner", {}, True),
+            ("Group member", eligible, True),
+            ("Group member", {**eligible, "activation_controls": ("mfa",)}, False),
+        ):
+            graph = self.grouped(users, access, **fields)
+            packets, clear = self.ranked(graph)
+            self.assertEqual(USE in packets, open_, (access, fields))
+            self.assertEqual(self.CLEAR in clear, not open_)
+            if open_:
+                self.assertIn("they can get into the group Break Glass, which it excludes", packets[USE].summary)
+                self.assertIn("way around the policy", packets[USE].action)
+                self.assertNotIn("g-step", clear)
+                self.assertNotIn(USE, self.ranked(apply_fix(graph, packets[USE]))[0])
+
+    def test_a_person_who_can_leave_the_only_included_group_is_ranked(self) -> None:
+        eligible = {"standing": False, "pim": "eligible", "activation_read": True}
+        only = {"includeGroups": ["bg"]}
+        for users, access, fields, open_ in (
+            (only, "Group owner", {}, True),
+            (only, "Group member", eligible, False),
+            ({**only, "includeUsers": ["All"]}, "Group owner", {}, False),
+        ):
+            packets, _ = self.ranked(self.grouped(users, access, ("p-ada",), **fields))
+            self.assertEqual(USE in packets, open_, (users, access))
+
+    def test_every_policy_has_to_be_avoidable(self) -> None:
+        graph = self.grouped({"includeUsers": ["All"], "excludeGroups": ["bg"]})
+        graph.access_policies += (access_policy(policy("Everyone")),)
+        self.assertNotIn(USE, self.ranked(graph)[0])
+
+
 class FailedHostReadTests(unittest.TestCase):
     def test_a_failed_host_read_keeps_the_identity_off_the_clear_list(self) -> None:
         for item, ranked in (("PIM eligible assignments", True), ("deny assignments", False)):
@@ -217,14 +323,17 @@ class DirectoryRoleTests(unittest.TestCase):
         for person in ("ada", "chris"):
             graph.add_principal(Principal(id=person, name=person.title(), kind=PrincipalKind.HUMAN))
 
-        def listed(_token, path):
+        def listed(_token, path, version="v1.0"):
             self.assertNotIn(" ", path)
-            value = next(value for key, value in rows.items() if key in path)
+            value = next((value for key, value in rows.items() if key in path), [])
             if isinstance(value, Exception):
                 raise value
             return value
 
-        with mock.patch.object(connectors, "_graph_list", side_effect=listed) as calls:
+        with (
+            mock.patch.object(connectors, "_graph_list", side_effect=listed) as calls,
+            mock.patch.object(connectors, "_graph_get", return_value={"displayName": "Break Glass"}),
+        ):
             entra.read_directory_roles(graph, "t")
             entra.read_conditional_access(graph, "t")
         return graph, [call.args[1] for call in calls.call_args_list]
@@ -255,6 +364,20 @@ class DirectoryRoleTests(unittest.TestCase):
         rows["/transitiveMemberOf"] = [{"id": "other"}]
         graph, _ = self.read(rows)
         self.assertIn("e-ada", {path.grant_id for path in assess(graph).clear_paths})
+
+    def test_who_can_change_an_excluded_group_is_read(self) -> None:
+        rows = self.rows()
+        rows["/transitiveMemberOf"] = []
+        rows["/conditionalAccess/policies"] = [policy(users={"includeUsers": ["All"], "excludeGroups": ["bg"]})]
+        rows = {"/groups/bg/owners": [{"id": "ada", "@odata.type": "#microsoft.graph.user"}], **rows}
+        graph, _ = self.read(rows)
+        self.assertEqual(graph.principals["bg"].name, "Break Glass")
+        packet = {item.id: item for item in assess(graph).packets}["unguarded_activation:e-ada"]
+        self.assertEqual(packet.evidence["activation"], "context_avoidable")
+        self.assertIn("they can get into the group Break Glass, which it excludes", packet.summary)
+        rows["/groups/bg/owners"] = ConnectorError("403")
+        graph, _ = self.read(rows)
+        self.assertTrue(any(note.startswith("Conditional Access: the owners") for note in map_read_gaps(graph)))
 
     def test_failed_entra_reads_are_named(self) -> None:
         rows = self.rows()

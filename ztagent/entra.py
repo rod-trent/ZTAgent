@@ -11,7 +11,7 @@ from dataclasses import replace
 
 from ztagent import connectors
 from ztagent.azure import activation_policy, policy_rules
-from ztagent.conditional import ENTRA_ROLES_UNREAD, access_policy, entra_role_resource
+from ztagent.conditional import ENTRA_ROLES_UNREAD, access_policy, entra_role_resource, policy_groups
 from ztagent.connectors import ConnectorError
 from ztagent.groups import (
     APPS,
@@ -208,28 +208,35 @@ def read_conditional_access(graph: TrustGraph, token: str) -> None:
 
     Nothing is read when no role uses a context. If the read fails,
     access_policies stays None and the context does not count as a control.
+
+    A policy can include or exclude a group, so who can change that group is
+    read too. That can add a PIM step with its own context, so this repeats
+    until no new group appears.
     """
 
-    grants = [grant for grant in graph.grants.values() if grant.pim and grant.activation_context]
-    contexts = {grant.activation_context.lower() for grant in grants}
-    if not contexts:
+    if not any(grant.pim and grant.activation_context for grant in graph.grants.values()):
         return
     try:
         raw = connectors._graph_list(token, "/identity/conditionalAccess/policies")
     except ConnectorError:
         return
-    policies = tuple(
-        policy
-        for policy in (access_policy(item) for item in raw)
-        if policy is not None and contexts & {item.lower() for item in policy.contexts}
-    )
-    graph.access_policies = policies
-    groups = {
-        group.lower()
-        for policy in policies
-        if policy.state.lower() == "enabled"
-        for group in policy.include_groups + policy.exclude_groups
-    }
+    targeting = [policy for policy in (access_policy(item) for item in raw) if policy is not None]
+    while True:
+        grants = [grant for grant in graph.grants.values() if grant.pim and grant.activation_context]
+        contexts = {grant.activation_context.lower() for grant in grants}
+        policies = tuple(policy for policy in targeting if contexts & {item.lower() for item in policy.contexts})
+        graph.access_policies = policies
+        named = policy_groups(policies)
+        new = [group_id for group_id in named if group_id not in graph.principals]
+        if not new:
+            break
+        known = {item.id for item in graph.principals.values() if item.kind == PrincipalKind.GROUP}
+        for group_id in new:
+            graph.add_principal(
+                Principal(id=group_id, name=group_id, kind=PrincipalKind.GROUP, members_read=False)
+            )
+        read_groups(graph, token, known)
+    groups = {group_id.lower() for group_id in named}
     if not groups:
         return
     people: set[str] = set()
@@ -251,15 +258,15 @@ def read_conditional_access(graph: TrustGraph, token: str) -> None:
         graph.memberships[person_id] = tuple(sorted(held & groups))
 
 
-def read_groups(graph: TrustGraph, token: str) -> None:
+def read_groups(graph: TrustGraph, token: str, known: set[str] | frozenset[str] = frozenset()) -> None:
     """Read each group that holds access: its members, its owners, and who PIM lets join or own it.
 
     A group nested inside it, or eligible to join it, is another way in, so
-    those groups are read until no new one appears.
+    those groups are read until no new one appears. `known` groups were read before.
     """
 
     activated: dict[str, set[str]] = {}
-    done: set[str] = set()
+    done: set[str] = set(known)
     while waiting := [
         item.id for item in graph.principals.values() if item.kind == PrincipalKind.GROUP and item.id not in done
     ]:
@@ -269,7 +276,7 @@ def read_groups(graph: TrustGraph, token: str) -> None:
             if graph.principals[group_id].members_read:
                 activated[group_id] = _read_group_access(graph, token, group_id)
     _drop_activated_members(graph, token, activated)
-    for group_id in done:
+    for group_id in done - known:
         steps = [
             grant
             for grant in graph.grants.values()
