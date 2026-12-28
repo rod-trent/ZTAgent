@@ -210,6 +210,43 @@ class StaleRankingTests(unittest.TestCase):
         self.assertEqual(etl.side_effects.get("opens"), [])
         self.assertEqual(by_id["enforcer:owner_can_add_credential:p-ada:p-vendor"].status, "retired")
 
+    def test_full_enforcer_waits_for_a_person_on_a_management_group_removal(self) -> None:
+        from ztagent.models import Resource, ResourceKind, Sensitivity
+
+        self._rank()
+        events, _state = sync_ledger(self.ledger)
+        graph = latest_graph(events)
+        self.assertIsNotNone(graph)
+        corp = "/providers/Microsoft.Management/managementGroups/corp"
+        graph.add_resource(Resource(corp, "Corp", ResourceKind.APP, Sensitivity.MODERATE))
+        graph.add_resource(
+            Resource("/subscriptions/sub-b", "Finance", ResourceKind.APP, Sensitivity.MODERATE, parent_id=corp)
+        )
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, resource_id=corp, applies_to=("r-etl-host",))
+        append_events(
+            self.ledger,
+            [
+                AuditEvent(
+                    id=f"evt-{len(events) + 1:04d}",
+                    at=events[-1].at,
+                    agent="cartographer",
+                    kind="estate_noted",
+                    message="The mapped estate shows Ada Lopez's Contributor at management group Corp.",
+                    actor="cartographer",
+                    data={"graph": graph_to_dict(graph)},
+                )
+            ],
+        )
+        authorize_task(self.ledger, "enforcer", full=True, by="Ada Lopez")
+        events, state = sync_ledger(self.ledger)
+        etl = {item.id: item for item in views(state)}["enforcer:managed_identity_use:p-ada:p-etl"]
+        self.assertEqual(etl.status, "pending")
+        self.assertIn("including Finance", etl.side_effects.get("wider_scope", ""))
+        estate = latest_graph(events)
+        self.assertIsNotNone(estate)
+        self.assertTrue(estate.grants["g-ada-etl-host"].standing)
+
     def test_a_remap_keeps_an_authorized_fixture_fix_and_records_the_end(self) -> None:
         self._rank()
         authorize_task(

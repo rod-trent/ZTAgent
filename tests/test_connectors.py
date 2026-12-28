@@ -144,6 +144,57 @@ class ConnectorTests(unittest.TestCase):
             "Group",
         )
 
+    def test_a_management_group_assignment_is_kept_and_linked(self) -> None:
+        from ztagent.azure import _add_assignment, link_management_groups, management_group_id
+        from ztagent.models import Principal, PrincipalKind, TrustGraph
+
+        host = "/subscriptions/sub-a/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/etl"
+        definition = "/providers/Microsoft.Authorization/roleDefinitions/b24988ac"
+        graph = TrustGraph("azure")
+        graph.add_principal(Principal(id="p-ada", name="Ada Lopez", kind=PrincipalKind.HUMAN))
+        _add_assignment(
+            graph,
+            "",
+            {
+                "id": "/providers/Microsoft.Management/managementGroups/corp/providers/"
+                "Microsoft.Authorization/roleAssignments/ra-1",
+                "properties": {
+                    "principalId": "p-ada",
+                    "principalType": "User",
+                    "scope": "/providers/microsoft.management/managementGroups/corp",
+                    "roleDefinitionId": definition,
+                },
+            },
+            {definition: "Contributor"},
+            applies_to=host,
+        )
+        corp = management_group_id("corp")
+        grant = next(iter(graph.grants.values()))
+        self.assertEqual(grant.resource_id, corp)
+        self.assertEqual(grant.applies_to, (host,))
+        self.assertFalse(graph.resources[corp].children_read)
+        self.assertTrue(graph.reaches(grant, host))
+
+        linked = link_management_groups(
+            graph,
+            [
+                {
+                    "subscriptionId": "sub-a",
+                    "name": "Production",
+                    "properties": {
+                        "managementGroupAncestorsChain": [
+                            {"name": "corp", "displayName": "Corp"},
+                            {"name": "root", "displayName": "Tenant Root"},
+                        ]
+                    },
+                }
+            ],
+        )
+        self.assertEqual(linked, ["/subscriptions/sub-a"])
+        self.assertEqual(graph.resources["/subscriptions/sub-a"].parent_id, corp)
+        self.assertEqual(graph.resources[corp].parent_id, management_group_id("root"))
+        self.assertEqual(graph.resources[corp].name, "Corp")
+
     def test_agent_identities_have_no_standing_admin(self) -> None:
         graph = read_estate().graph
         for identity in IDENTITIES.values():

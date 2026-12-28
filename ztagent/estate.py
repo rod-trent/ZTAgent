@@ -60,6 +60,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 sensitivity=Sensitivity(str(item["sensitivity"])),
                 owner_id=item.get("owner_id"),
                 parent_id=item.get("parent_id"),
+                children_read=bool(item.get("children_read", True)),
             )
         )
     for item in raw.get("grants", []):
@@ -82,6 +83,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                     expires_on=str(exception["expires_on"]),
                     expired=bool(exception["expired"]),
                 ),
+                applies_to=tuple(str(target) for target in item.get("applies_to") or ()),
             )
         )
     return graph
@@ -127,6 +129,7 @@ def _resource(item: Resource) -> dict[str, Any]:
         "sensitivity": item.sensitivity.value,
         "owner_id": item.owner_id,
         "parent_id": item.parent_id,
+        "children_read": item.children_read,
     }
 
 
@@ -140,6 +143,7 @@ def _grant(item: Grant) -> dict[str, Any]:
         "standing": item.standing,
         "created_days_ago": item.created_days_ago,
         "last_used_days": item.last_used_days,
+        "applies_to": list(item.applies_to),
     }
     if item.exception is not None:
         payload["exception"] = {

@@ -259,6 +259,54 @@ class CharterTests(unittest.TestCase):
             [packet.id for packet in assess(none).packets],
         )
 
+    def test_contributor_at_an_unlinked_management_group_stays_a_finding(self) -> None:
+        from dataclasses import replace
+
+        from ztagent.rules import map_read_gaps
+
+        corp = "/providers/Microsoft.Management/managementGroups/corp"
+        graph = contoso()
+        graph.add_resource(Resource(corp, "corp", ResourceKind.APP, Sensitivity.MODERATE, children_read=False))
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, resource_id=corp, applies_to=("r-etl-host",))
+        result = assess(graph)
+        packets = {item.id: item for item in result.packets}
+        packet = packets["managed_identity_use:p-ada:p-etl"]
+        self.assertIn("management group corp", packet.side_effects.summary)
+        self.assertIn("full reach is not known", packet.side_effects.summary)
+        clear = [path.grant_id for path in result.clear_paths]
+        self.assertNotIn("g-etl-ledger", clear)
+        self.assertNotIn("g-ada-etl-host", clear)
+        notes = " ".join(map_read_gaps(graph))
+        self.assertIn("did not link", notes)
+        self.assertIn("subscriptions under it were not read", notes)
+
+    def test_removing_a_management_group_assignment_names_the_other_subscription(self) -> None:
+        from dataclasses import replace
+
+        corp = "/providers/Microsoft.Management/managementGroups/corp"
+        graph = contoso()
+        graph.add_resource(Resource(corp, "Corp", ResourceKind.APP, Sensitivity.MODERATE))
+        graph.add_resource(
+            Resource("/subscriptions/sub-a", "Production", ResourceKind.APP, Sensitivity.MODERATE, parent_id=corp)
+        )
+        graph.add_resource(
+            Resource("/subscriptions/sub-b", "Finance", ResourceKind.APP, Sensitivity.MODERATE, parent_id=corp)
+        )
+        host = graph.resource("r-etl-host")
+        graph.resources[host.id] = replace(host, parent_id="/subscriptions/sub-a")
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, resource_id=corp)
+        packet = next(item for item in assess(graph).packets if item.id == "managed_identity_use:p-ada:p-etl")
+        wider = packet.side_effects.wider_scope
+        self.assertIn("management group Corp", wider)
+        self.assertIn("including Finance", wider)
+        self.assertNotIn("Production", wider)
+        self.assertIn(wider, packet.side_effects.summary)
+
+        direct = next(item for item in assess(contoso()).packets if item.id == "managed_identity_use:p-ada:p-etl")
+        self.assertEqual(direct.side_effects.wider_scope, "")
+
     def test_a_read_action_does_not_run_the_azure_resource(self) -> None:
         from dataclasses import replace
 

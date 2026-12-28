@@ -702,7 +702,7 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
     seen: set[str] = set()
     for host in hosts:
         for grant in graph.grants.values():
-            if not grant.standing or not graph.covers(grant.resource_id, host.id):
+            if not grant.standing or not graph.reaches(grant, host.id):
                 continue
             if not can_run_azure_resource(grant.permission):
                 continue
@@ -852,7 +852,7 @@ def _assign_grant(graph: TrustGraph, person_id: str, identity_resource: str | No
         if not can_assign_managed_identity(grant.permission):
             continue
         if identity_resource and (
-            grant.resource_id == identity_resource or graph.covers(grant.resource_id, identity_resource)
+            grant.resource_id == identity_resource or graph.reaches(grant, identity_resource)
         ):
             return grant
         if identity_resource is None and can_assign_managed_identity(grant.permission):
@@ -872,6 +872,8 @@ def _run_grant_elsewhere(
         if resource is None:
             continue
         if resource.id in current_hosts:
+            continue
+        if any(host_id in grant.applies_to for host_id in current_hosts):
             continue
         if any(graph.covers(resource.id, host_id) or graph.covers(host_id, resource.id) for host_id in current_hosts):
             # A grant on the current host, or on a parent that already reaches it,
@@ -932,11 +934,47 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
                 continue
             if not grant.standing or not can_run_azure_resource(grant.permission):
                 continue
-            if any(graph.covers(grant.resource_id, host.id) for host in hosts):
+            if any(graph.reaches(grant, host.id) for host in hosts):
                 notes.append(
                     f"{principal.name}: {grant.permission} is assigned to a group. Membership was not checked."
                 )
+        for grant in graph.grants.values():
+            if not grant.standing or not can_run_azure_resource(grant.permission):
+                continue
+            assigned = graph.resources.get(grant.resource_id)
+            if assigned is None:
+                continue
+            for host in hosts:
+                if not graph.reaches(grant, host.id):
+                    continue
+                if not graph.covers(grant.resource_id, host.id):
+                    notes.append(
+                        f"{principal.name}: {grant.permission} is assigned at {scope_label(assigned)}. "
+                        f"Azure applies it to {host.name}, and the map did not link {host.name} to it."
+                    )
+                if not assigned.children_read:
+                    notes.append(
+                        f"{principal.name}: {grant.permission} is assigned at {scope_label(assigned)}. "
+                        f"The subscriptions under it were not read."
+                    )
+                break
     return notes
+
+
+def scope_kind(resource_id: str) -> str:
+    parts = [part.lower() for part in resource_id.split("/") if part]
+    if len(parts) >= 4 and parts[:3] == ["providers", "microsoft.management", "managementgroups"]:
+        return "management group"
+    if len(parts) == 2 and parts[0] == "subscriptions":
+        return "subscription"
+    if len(parts) == 4 and parts[0] == "subscriptions" and parts[2] == "resourcegroups":
+        return "resource group"
+    return ""
+
+
+def scope_label(resource: Resource) -> str:
+    kind = scope_kind(resource.id)
+    return f"{kind} {resource.name}" if kind else resource.name
 
 
 def _managed_identity_unread(graph: TrustGraph, identity: Principal) -> RuleHit | None:
@@ -1039,7 +1077,7 @@ def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> li
             continue
         if not grant.standing or not can_run_azure_resource(grant.permission):
             continue
-        host = next((item for item in hosts if graph.covers(grant.resource_id, item.id)), None)
+        host = next((item for item in hosts if graph.reaches(grant, item.id)), None)
         if host is None:
             continue
         assigned = graph.resource(grant.resource_id)

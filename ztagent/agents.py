@@ -574,7 +574,7 @@ def _due(
         current = None if record.rule_id == "token_theft" else _packet_on_estate(estate, record.packet_id)
         if record.rule_id != "token_theft" and current is None:
             continue
-        if current is not None and _opens_finding(current):
+        if current is not None and _needs_person(current):
             continue
         grant = accepted_state.full_grants[record.agent]
         data = _decision_data(record, current, via="full_task")
@@ -1192,6 +1192,14 @@ def _opens_finding(packet: DecisionPacket) -> bool:
     return packet.side_effects is not None and bool(packet.side_effects.opens)
 
 
+def _reaches_wider(packet: DecisionPacket) -> bool:
+    return packet.side_effects is not None and bool(packet.side_effects.wider_scope)
+
+
+def _needs_person(packet: DecisionPacket) -> bool:
+    return _opens_finding(packet) or _reaches_wider(packet)
+
+
 def _decision_data(record: TaskRecord, packet: DecisionPacket | None, *, via: str) -> dict[str, Any]:
     data: dict[str, Any] = {
         "via": via,
@@ -1433,6 +1441,7 @@ def _side_effect_source(packet: DecisionPacket) -> dict[str, Any]:
             for item in effects.score_deltas
         ],
         "summary": effects.summary,
+        "wider_scope": effects.wider_scope,
     }
 
 
@@ -1449,6 +1458,9 @@ def _status(record: TaskRecord, state: LogState) -> str:
         if record.rule_id and record.rule_id != "token_theft" and _pending_packet(state, record) is None:
             return "pending"
         if _held_by_full_task(record, state):
+            packet = _pending_packet(state, record)
+            if packet is not None and _reaches_wider(packet):
+                return "pending"
             if _safe_sibling_open(record, state):
                 return "deferred"
             return "pending"
@@ -1460,7 +1472,7 @@ def _held_by_full_task(record: TaskRecord, state: LogState) -> bool:
     if not record.rule_id or record.rule_id == "token_theft":
         return False
     packet = _pending_packet(state, record)
-    return packet is not None and _opens_finding(packet)
+    return packet is not None and _needs_person(packet)
 
 
 def _safe_sibling_open(record: TaskRecord, state: LogState) -> bool:
@@ -1476,7 +1488,7 @@ def _safe_sibling_open(record: TaskRecord, state: LogState) -> bool:
         if other.rule_id == "token_theft":
             return True
         packet = _pending_packet(state, other)
-        if packet is not None and not _opens_finding(packet):
+        if packet is not None and not _needs_person(packet):
             return True
     return False
 

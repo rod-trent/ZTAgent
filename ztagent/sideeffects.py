@@ -17,7 +17,7 @@ from ztagent.models import (
     SideEffects,
     TrustGraph,
 )
-from ztagent.rules import proposed_person
+from ztagent.rules import proposed_person, scope_label
 
 
 def clone_graph(graph: TrustGraph) -> TrustGraph:
@@ -59,7 +59,54 @@ def side_effects(graph: TrustGraph, packet: DecisionPacket, rank) -> SideEffects
         for packet_id in sorted(before)
         if packet_id in later and before[packet_id] != later[packet_id]
     )
-    return SideEffects(closes, opens, deltas, _summary(closes, opens, deltas))
+    wider = wider_scope(graph, after, packet)
+    summary = _summary(closes, opens, deltas)
+    if wider:
+        summary = f"{summary} {wider}"
+    return SideEffects(closes, opens, deltas, summary, wider)
+
+
+def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) -> str:
+    """Describe a changed Azure assignment whose scope sits above the resource on the path."""
+
+    targets = [packet.evidence.get("host_resource_id", "")]
+    identity = graph.principals.get(packet.evidence.get("identity_id", ""))
+    if identity is not None and identity.identity_resource_id:
+        targets.append(identity.identity_resource_id)
+    targets = [target for target in targets if target]
+    notes: list[str] = []
+    for grant in graph.grants.values():
+        if after.grants.get(grant.id) == grant:
+            continue
+        target_id = next(
+            (target for target in targets if target != grant.resource_id and graph.reaches(grant, target)),
+            None,
+        )
+        scope = graph.resources.get(grant.resource_id)
+        if target_id is None or scope is None:
+            continue
+        target = graph.resources.get(target_id)
+        holder = graph.principals.get(grant.principal_id)
+        target_name = target.name if target is not None else target_id
+        holder_name = holder.name if holder is not None else grant.principal_id
+        text = (
+            f"This assignment is at {scope_label(scope)}, above {target_name}. "
+            f"Removing it ends {grant.permission} for {holder_name} on everything under {scope.name}"
+        )
+        others = sorted(
+            resource.name
+            for resource in graph.resources.values()
+            if resource.parent_id == scope.id
+            and resource.id != target_id
+            and not graph.covers(resource.id, target_id)
+        )
+        if others:
+            text += ", including " + ", ".join(others)
+        text += "."
+        if not scope.children_read:
+            text += f" The subscriptions under {scope.name} were not read, so the full reach is not known."
+        notes.append(text)
+    return " ".join(notes)
 
 
 def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:

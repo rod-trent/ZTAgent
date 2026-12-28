@@ -17,6 +17,11 @@ from ztagent.connectors import ConnectorError
 from ztagent.models import Grant, Mechanism, Principal, PrincipalKind, Resource, ResourceKind, Sensitivity, TrustGraph
 
 ARM = "https://management.azure.com"
+MANAGEMENT_GROUPS = "/providers/Microsoft.Management/managementGroups/"
+SUBSCRIPTIONS_QUERY = (
+    "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' "
+    "| project id, name, subscriptionId, properties"
+)
 
 
 def azure_configured() -> bool:
@@ -30,6 +35,10 @@ def read_azure(graph: TrustGraph) -> None:
     token = _azure_token()
     subscriptions = _subscription_ids(token)
     resources = _resource_graph(token, subscriptions)
+    try:
+        link_management_groups(graph, _subscription_containers(token, subscriptions=subscriptions))
+    except ConnectorError:
+        pass
     by_id = {str(item.get("id", "")).lower(): item for item in resources if item.get("id")}
     role_names: dict[str, str] = {}
     for principal in list(graph.principals.values()):
@@ -64,9 +73,59 @@ def read_azure(graph: TrustGraph) -> None:
                 read_ok = False
                 continue
             for assignment in assignments:
-                _add_assignment(graph, token, assignment, role_names)
+                _add_assignment(graph, token, assignment, role_names, applies_to=scope)
         current = graph.principals[principal.id]
         graph.principals[principal.id] = replace(current, rbac_read=read_ok and bool(hosts or principal.identity_scope != "user"))
+    _read_management_groups(graph, token)
+
+
+def is_management_group(scope: str) -> bool:
+    return scope.lower().startswith(MANAGEMENT_GROUPS.lower())
+
+
+def management_group_id(name: str) -> str:
+    return MANAGEMENT_GROUPS + name
+
+
+def canonical_scope(scope: str) -> str:
+    """Use one spelling for a management group scope, so the map links it once."""
+
+    if is_management_group(scope):
+        return management_group_id(scope[len(MANAGEMENT_GROUPS):].strip("/"))
+    return scope
+
+
+def link_management_groups(graph: TrustGraph, containers: list[dict]) -> list[str]:
+    """Link each subscription to its management groups, up to the root.
+
+    `managementGroupAncestorsChain` lists the direct parent first.
+    """
+
+    linked: list[str] = []
+    for item in containers:
+        subscription = str(item.get("subscriptionId") or "")
+        if not subscription:
+            continue
+        properties = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+        chain = properties.get("managementGroupAncestorsChain")
+        if not isinstance(chain, list):
+            chain = []
+        subscription_id = "/subscriptions/" + subscription
+        _ensure_resource(graph, subscription_id, str(item.get("name") or subscription))
+        _rename_placeholder(graph, subscription_id, str(item.get("name") or ""))
+        child = subscription_id
+        for ancestor in chain:
+            if not isinstance(ancestor, dict) or not ancestor.get("name"):
+                break
+            parent = management_group_id(str(ancestor["name"]))
+            _ensure_resource(graph, parent, str(ancestor.get("displayName") or ancestor["name"]))
+            _rename_placeholder(graph, parent, str(ancestor.get("displayName") or ""))
+            current = graph.resources[child]
+            if current.parent_id != parent:
+                graph.resources[child] = replace(current, parent_id=parent)
+            child = parent
+        linked.append(subscription_id)
+    return linked
 
 
 def hosts_from_resource_graph(identity_resource_id: str, resources: list[dict]) -> list[str]:
@@ -87,7 +146,7 @@ def assignment_grant(assignment: dict, role_name: str) -> Grant | None:
 
     properties = assignment.get("properties") if isinstance(assignment.get("properties"), dict) else assignment
     principal_id = str(properties.get("principalId") or "")
-    scope = str(properties.get("scope") or assignment.get("scope") or "")
+    scope = canonical_scope(str(properties.get("scope") or assignment.get("scope") or ""))
     assignment_id = str(assignment.get("id") or properties.get("id") or "")
     if not principal_id or not scope or not assignment_id or not role_name:
         return None
@@ -137,7 +196,35 @@ def _hosts_for_user_identity(identity_resource_id: str, resources: list[dict]) -
 def _ensure_resource(graph: TrustGraph, resource_id: str, name: str) -> None:
     if resource_id in graph.resources:
         return
-    graph.add_resource(Resource(resource_id, name or resource_id, ResourceKind.APP, Sensitivity.MODERATE))
+    graph.add_resource(
+        Resource(
+            resource_id,
+            name or resource_id,
+            ResourceKind.APP,
+            Sensitivity.MODERATE,
+            children_read=not is_management_group(resource_id),
+        )
+    )
+
+
+def _rename_placeholder(graph: TrustGraph, resource_id: str, name: str) -> None:
+    current = graph.resources[resource_id]
+    if name and current.name == resource_id.rsplit("/", 1)[-1]:
+        graph.resources[resource_id] = replace(current, name=name)
+
+
+def _read_management_groups(graph: TrustGraph, token: str) -> None:
+    """List the subscriptions under each management group that holds an assignment."""
+
+    scopes = {grant.resource_id for grant in graph.grants.values() if is_management_group(grant.resource_id)}
+    for scope in sorted(scopes):
+        name = scope[len(MANAGEMENT_GROUPS):]
+        try:
+            containers = _subscription_containers(token, management_group=name)
+        except ConnectorError:
+            continue
+        link_management_groups(graph, containers)
+        graph.resources[scope] = replace(graph.resources[scope], children_read=True)
 
 
 def _ensure_parents(graph: TrustGraph, resource_id: str) -> None:
@@ -151,7 +238,14 @@ def _ensure_parents(graph: TrustGraph, resource_id: str) -> None:
         child = parent
 
 
-def _add_assignment(graph: TrustGraph, token: str, assignment: dict, role_names: dict[str, str]) -> None:
+def _add_assignment(
+    graph: TrustGraph,
+    token: str,
+    assignment: dict,
+    role_names: dict[str, str],
+    *,
+    applies_to: str = "",
+) -> None:
     properties = assignment.get("properties") if isinstance(assignment.get("properties"), dict) else {}
     definition = str(properties.get("roleDefinitionId") or "")
     role_name = role_names.get(definition)
@@ -175,8 +269,12 @@ def _add_assignment(graph: TrustGraph, token: str, assignment: dict, role_names:
         )
     _ensure_resource(graph, grant.resource_id, grant.resource_id.rsplit("/", 1)[-1])
     _ensure_parents(graph, grant.resource_id)
-    if grant.id not in graph.grants:
+    current = graph.grants.get(grant.id)
+    if current is None:
         graph.add_grant(grant)
+        current = grant
+    if applies_to and applies_to != grant.resource_id and applies_to not in current.applies_to:
+        graph.grants[grant.id] = replace(current, applies_to=current.applies_to + (applies_to,))
 
 
 def _azure_credentials() -> tuple[str, str, str]:
@@ -237,6 +335,29 @@ def _resource_graph(token: str, subscriptions: list[str]) -> list[dict]:
             "subscriptions": subscriptions,
             "query": "Resources | where isnotempty(identity) | project id, name, type, identity",
         },
+    )
+    data = payload.get("data")
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    return []
+
+
+def _subscription_containers(
+    token: str,
+    *,
+    subscriptions: list[str] | None = None,
+    management_group: str = "",
+) -> list[dict]:
+    body: dict = {"query": SUBSCRIPTIONS_QUERY}
+    if management_group:
+        body["managementGroups"] = [management_group]
+    else:
+        body["subscriptions"] = subscriptions or []
+    payload = _arm(
+        token,
+        "POST",
+        "/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01",
+        body,
     )
     data = payload.get("data")
     if isinstance(data, list):

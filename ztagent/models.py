@@ -105,6 +105,7 @@ class Resource:
     sensitivity: Sensitivity
     owner_id: str | None = None
     parent_id: str | None = None
+    children_read: bool = True
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,9 @@ class Grant:
     created_days_ago: int = 0
     last_used_days: int | None = None
     exception: AccessException | None = None
+    # Resources where Azure listed this assignment with atScope(), even when
+    # the scope chain between them is not on the map.
+    applies_to: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -159,6 +163,7 @@ class SideEffects:
     opens: tuple[str, ...]
     score_deltas: tuple[ScoreDelta, ...]
     summary: str
+    wider_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -260,6 +265,11 @@ class TrustGraph:
         if principal.host_resource_id:
             return (principal.host_resource_id,)
         return ()
+
+    def reaches(self, grant: Grant, resource_id: str) -> bool:
+        """True when the grant applies to the resource, by scope chain or by Azure's atScope() list."""
+
+        return resource_id in grant.applies_to or self.covers(grant.resource_id, resource_id)
 
     def covers(self, grant_resource_id: str, host_id: str) -> bool:
         """True when a grant on grant_resource_id reaches the host, including inheritance."""
