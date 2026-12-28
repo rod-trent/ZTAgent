@@ -18,7 +18,7 @@ from ztagent.models import (
     TrustGraph,
 )
 from ztagent.policy import is_privileged
-from ztagent.rules import evaluate, unread_host_hides_run_grant
+from ztagent.rules import activation_phrase, evaluate, live_grant, unread_host_hides_run_grant
 from ztagent.score import score_managed_identity_use, score_owner_credential, score_path
 from ztagent.sideeffects import side_effects
 
@@ -71,6 +71,7 @@ def assess(graph: TrustGraph) -> Assessment:
                 resource_name=resource.name,
                 permission=grant.permission,
                 standing=grant.standing,
+                activation=activation_phrase(grant) if grant.pim else "",
             )
         )
     return Assessment(
@@ -108,7 +109,7 @@ def ai_reachable(principal: Principal, grant: Grant | None, resource: Resource |
         return True
     if grant is not None and grant.mechanism in _REPLAYABLE_MECHANISMS:
         return True
-    if grant is not None and grant.standing and is_privileged(grant.permission):
+    if grant is not None and live_grant(grant) and is_privileged(grant.permission):
         return True
     if principal.secret_age_days is not None and principal.kind in {
         PrincipalKind.SERVICE_PRINCIPAL,

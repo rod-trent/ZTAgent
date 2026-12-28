@@ -195,10 +195,11 @@ function renderClear(paths) {
   if (!paths.length) return;
   const block = add(clearPaths, "div", "clear");
   add(block, "h3", "", "Clear paths");
-  add(block, "p", "quiet", "These grants produced no task. Just-in-time privilege stays off the queue.");
+  add(block, "p", "quiet", "These grants produced no task. Just-in-time privilege stays off the queue when activation requires approval or MFA.");
   const list = add(block, "ul");
   for (const path of paths) {
-    const posture = path.standing ? "standing" : "just-in-time";
+    let posture = path.standing ? "standing" : "just-in-time";
+    if (path.activation) posture += `, ${path.activation}`;
     add(list, "li", "", `${path.principal_name} → ${path.resource_name} · ${path.permission} · ${posture}`);
   }
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -95,6 +96,7 @@ class Principal:
     host_resource_ids: tuple[str, ...] = ()
     identity_resource_id: str | None = None
     members_read: bool = True
+    member_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,52 @@ class Resource:
     owner_id: str | None = None
     parent_id: str | None = None
     children_read: bool = True
+    denies: tuple[DenyRule, ...] = ()
+    unread: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RolePermissions:
+    """What an Azure role definition allows. Wildcards follow Azure: `*` matches any text."""
+
+    actions: tuple[str, ...] = ()
+    not_actions: tuple[str, ...] = ()
+    data_actions: tuple[str, ...] = ()
+    not_data_actions: tuple[str, ...] = ()
+
+    def allows(self, operation: str) -> bool:
+        return _matches(operation, self.actions) and not _matches(operation, self.not_actions)
+
+    def allows_data(self, operation: str) -> bool:
+        return _matches(operation, self.data_actions) and not _matches(operation, self.not_data_actions)
+
+
+def _matches(operation: str, patterns: tuple[str, ...]) -> bool:
+    lowered = operation.lower()
+    return any(fnmatch.fnmatchcase(lowered, pattern.lower()) for pattern in patterns)
+
+
+EVERYONE = "00000000-0000-0000-0000-000000000000"
+
+
+@dataclass(frozen=True)
+class DenyRule:
+    """An Azure deny assignment that applies to a resource."""
+
+    id: str
+    name: str
+    permissions: RolePermissions
+    principal_ids: tuple[str, ...]
+    exclude_ids: tuple[str, ...] = ()
+
+    def blocks(self, operation: str, data: bool, principal_ids: set[str]) -> bool:
+        if principal_ids & set(self.exclude_ids):
+            return False
+        if EVERYONE not in self.principal_ids and not principal_ids & set(self.principal_ids):
+            return False
+        if data:
+            return self.permissions.allows_data(operation)
+        return self.permissions.allows(operation)
 
 
 @dataclass(frozen=True)
@@ -122,6 +170,16 @@ class Grant:
     # Resources where Azure listed this assignment with atScope(), even when
     # the scope chain between them is not on the map.
     applies_to: tuple[str, ...] = ()
+    role: RolePermissions | None = None
+    condition: str = ""
+    # "eligible" or "activated" when Privileged Identity Management holds the assignment.
+    pim: str = ""
+    ends: str = ""
+    role_definition_id: str = ""
+    # What PIM requires to activate: approval, mfa, authentication_context, justification, ticket.
+    activation_controls: tuple[str, ...] = ()
+    activation_read: bool = False
+    activation_max: str = ""
 
 
 @dataclass(frozen=True)
@@ -198,6 +256,7 @@ class ClearPath:
     resource_name: str
     permission: str
     standing: bool
+    activation: str = ""
 
 
 @dataclass(frozen=True)
@@ -265,6 +324,22 @@ class TrustGraph:
         if principal.host_resource_id:
             return (principal.host_resource_id,)
         return ()
+
+    def groups_of(self, principal_id: str) -> set[str]:
+        return {
+            group.id
+            for group in self.principals.values()
+            if group.kind == PrincipalKind.GROUP and principal_id in group.member_ids
+        }
+
+    def denied(self, resource_id: str, principal_id: str, operation: str, data: bool = False) -> bool:
+        """True when a deny assignment on the resource blocks the operation for the principal."""
+
+        resource = self.resources.get(resource_id)
+        if resource is None or not resource.denies:
+            return False
+        ids = {principal_id} | self.groups_of(principal_id)
+        return any(rule.blocks(operation, data, ids) for rule in resource.denies)
 
     def reaches(self, grant: Grant, resource_id: str) -> bool:
         """True when the grant applies to the resource, by scope chain or by Azure's atScope() list."""

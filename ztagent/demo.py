@@ -315,6 +315,10 @@ def contoso() -> TrustGraph:
             standing=False,
             created_days_ago=100,
             last_used_days=2,
+            pim="eligible",
+            activation_controls=("approval", "mfa", "justification"),
+            activation_read=True,
+            activation_max="8 hours",
         )
     )
     graph.add_grant(

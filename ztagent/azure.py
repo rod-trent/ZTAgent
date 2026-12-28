@@ -8,13 +8,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import replace
 
 from ztagent.connectors import ConnectorError
-from ztagent.models import Grant, Mechanism, Principal, PrincipalKind, Resource, ResourceKind, Sensitivity, TrustGraph
+from ztagent.models import (
+    DenyRule,
+    Grant,
+    Mechanism,
+    Principal,
+    PrincipalKind,
+    Resource,
+    ResourceKind,
+    RolePermissions,
+    Sensitivity,
+    TrustGraph,
+)
 
 ARM = "https://management.azure.com"
 MANAGEMENT_GROUPS = "/providers/Microsoft.Management/managementGroups/"
@@ -40,7 +52,7 @@ def read_azure(graph: TrustGraph) -> None:
     except ConnectorError:
         pass
     by_id = {str(item.get("id", "")).lower(): item for item in resources if item.get("id")}
-    role_names: dict[str, str] = {}
+    roles: dict[str, tuple[str, RolePermissions | None]] = {}
     for principal in list(graph.principals.values()):
         if principal.kind != PrincipalKind.WORKLOAD:
             continue
@@ -73,10 +85,206 @@ def read_azure(graph: TrustGraph) -> None:
                 read_ok = False
                 continue
             for assignment in assignments:
-                _add_assignment(graph, token, assignment, role_names, applies_to=scope)
+                _add_assignment(graph, token, assignment, roles, applies_to=scope)
+            _read_pim_and_denies(graph, token, scope, roles)
         current = graph.principals[principal.id]
         graph.principals[principal.id] = replace(current, rbac_read=read_ok and bool(hosts or principal.identity_scope != "user"))
     _read_management_groups(graph, token)
+    read_activation_policies(graph, token)
+
+
+def read_activation_policies(graph: TrustGraph, token: str) -> None:
+    """Read the PIM activation settings for each eligible or activated grant.
+
+    A grant whose settings cannot be read keeps activation_read False, so it
+    stays off the clear paths.
+    """
+
+    by_scope: dict[str, list[dict] | None] = {}
+    policies: dict[str, list[dict] | None] = {}
+    for grant in list(graph.grants.values()):
+        if not grant.pim or grant.activation_read or not grant.role_definition_id:
+            continue
+        scope = grant.resource_id
+        if scope not in by_scope:
+            try:
+                by_scope[scope] = _arm_values(
+                    token,
+                    scope.rstrip("/")
+                    + "/providers/Microsoft.Authorization/roleManagementPolicyAssignments?api-version=2020-10-01",
+                )
+            except ConnectorError:
+                by_scope[scope] = None
+        assignments = by_scope[scope]
+        if assignments is None:
+            continue
+        rules, policy_id = policy_rules(assignments, grant.role_definition_id)
+        if rules is None and policy_id:
+            if policy_id not in policies:
+                try:
+                    policy = _arm(token, "GET", f"{policy_id}?api-version=2020-10-01")
+                    properties = policy.get("properties") if isinstance(policy.get("properties"), dict) else {}
+                    policies[policy_id] = list(properties.get("effectiveRules") or properties.get("rules") or [])
+                except ConnectorError:
+                    policies[policy_id] = None
+            rules = policies[policy_id]
+        if rules is None:
+            continue
+        controls, maximum = activation_policy(rules)
+        graph.grants[grant.id] = replace(
+            grant,
+            activation_controls=controls,
+            activation_read=True,
+            activation_max=maximum,
+        )
+
+
+def _role_key(definition_id: str) -> str:
+    return definition_id.rstrip("/").rsplit("/", 1)[-1].lower()
+
+
+def policy_rules(assignments: list[dict], definition_id: str) -> tuple[list[dict] | None, str]:
+    """The effective PIM rules for a role from roleManagementPolicyAssignments, and the policy id."""
+
+    key = _role_key(definition_id)
+    for assignment in assignments:
+        properties = assignment.get("properties") if isinstance(assignment.get("properties"), dict) else assignment
+        if _role_key(str(properties.get("roleDefinitionId") or "")) != key:
+            continue
+        rules = properties.get("effectiveRules")
+        policy_id = str(properties.get("policyId") or "")
+        return (list(rules) if rules else None), policy_id
+    return None, ""
+
+
+def activation_policy(rules: list[dict]) -> tuple[tuple[str, ...], str]:
+    """What a person must do to activate the role, and the longest activation."""
+
+    found: set[str] = set()
+    maximum = ""
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        rule_id = str(rule.get("id") or "").lower()
+        if rule_id == "approval_enduser_assignment":
+            setting = rule.get("setting") if isinstance(rule.get("setting"), dict) else {}
+            if setting.get("isApprovalRequired"):
+                found.add("approval")
+        elif rule_id == "enablement_enduser_assignment":
+            enabled = {str(value).lower() for value in rule.get("enabledRules") or ()}
+            if "multifactorauthentication" in enabled:
+                found.add("mfa")
+            if "justification" in enabled:
+                found.add("justification")
+            if "ticketing" in enabled:
+                found.add("ticket")
+        elif rule_id == "authenticationcontext_enduser_assignment":
+            if rule.get("isEnabled") and rule.get("claimValue"):
+                found.add("authentication_context")
+        elif rule_id == "expiration_enduser_assignment":
+            maximum = _duration(str(rule.get("maximumDuration") or ""))
+    order = ("approval", "mfa", "authentication_context", "justification", "ticket")
+    return tuple(item for item in order if item in found), maximum
+
+
+def _duration(text: str) -> str:
+    """Turn an ISO 8601 duration such as PT8H or P1D into words."""
+
+    match = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?", text.strip().upper())
+    if not match or not any(match.groups()):
+        return text
+    parts = []
+    for value, unit in zip(match.groups(), ("day", "hour", "minute")):
+        if value:
+            count = int(value)
+            parts.append(f"{count} {unit}{'' if count == 1 else 's'}")
+    return " ".join(parts)
+
+
+def _read_pim_and_denies(
+    graph: TrustGraph,
+    token: str,
+    scope: str,
+    roles: dict[str, tuple[str, RolePermissions | None]],
+) -> None:
+    unread: list[str] = []
+    try:
+        for instance in _arm_values(token, _at_scope(scope, "roleEligibilityScheduleInstances", "2020-10-01")):
+            _add_assignment(graph, token, instance, roles, applies_to=scope, pim="eligible")
+    except ConnectorError:
+        unread.append("PIM eligible assignments")
+    try:
+        mark_activations(graph, _arm_values(token, _at_scope(scope, "roleAssignmentScheduleInstances", "2020-10-01")))
+    except ConnectorError:
+        unread.append("PIM activations")
+    try:
+        denies = _arm_values(token, _at_scope(scope, "denyAssignments", "2022-04-01"))
+    except ConnectorError:
+        denies = []
+        unread.append("deny assignments")
+    resource = graph.resources.get(scope)
+    if resource is None:
+        return
+    rules = tuple(rule for rule in (deny_rule(item, scope) for item in denies) if rule is not None)
+    graph.resources[scope] = replace(
+        resource,
+        denies=rules,
+        unread=tuple(dict.fromkeys(resource.unread + tuple(unread))),
+    )
+
+
+def deny_rule(assignment: dict, resource_id: str) -> DenyRule | None:
+    """Turn an ARM deny assignment into a rule for the resource, or None if it does not apply there."""
+
+    properties = assignment.get("properties") if isinstance(assignment.get("properties"), dict) else assignment
+    scope = canonical_scope(str(properties.get("scope") or ""))
+    if properties.get("doNotApplyToChildScopes") and scope.lower().rstrip("/") != resource_id.lower().rstrip("/"):
+        return None
+    deny_id = str(assignment.get("id") or properties.get("id") or "")
+    if not deny_id:
+        return None
+
+    def ids(key: str) -> tuple[str, ...]:
+        return tuple(
+            str(item.get("id"))
+            for item in properties.get(key) or ()
+            if isinstance(item, dict) and item.get("id")
+        )
+
+    return DenyRule(
+        id=deny_id,
+        name=str(properties.get("denyAssignmentName") or deny_id.rsplit("/", 1)[-1]),
+        permissions=role_permissions(properties),
+        principal_ids=ids("principals"),
+        exclude_ids=ids("excludePrincipals"),
+    )
+
+
+def mark_activations(graph: TrustGraph, instances: list[dict]) -> None:
+    """Mark role assignments that PIM activated. They end on their own, like an Entra just-in-time role."""
+
+    for instance in instances:
+        properties = instance.get("properties") if isinstance(instance.get("properties"), dict) else instance
+        if str(properties.get("assignmentType") or "").lower() != "activated":
+            continue
+        origin = str(properties.get("originRoleAssignmentId") or "")
+        grant = next((item for item in graph.grants.values() if item.id.lower() == origin.lower()), None)
+        if grant is None:
+            continue
+        graph.grants[grant.id] = replace(
+            grant,
+            standing=False,
+            pim="activated",
+            ends=str(properties.get("endDateTime") or ""),
+        )
+
+
+def _at_scope(scope: str, collection: str, version: str) -> str:
+    return (
+        scope.rstrip("/")
+        + f"/providers/Microsoft.Authorization/{collection}"
+        + f"?api-version={version}&$filter=atScope()"
+    )
 
 
 def is_management_group(scope: str) -> bool:
@@ -141,7 +349,11 @@ def assignment_principal_type(assignment: dict) -> str:
     return str(properties.get("principalType") or "")
 
 
-def assignment_grant(assignment: dict, role_name: str) -> Grant | None:
+def assignment_grant(
+    assignment: dict,
+    role_name: str,
+    role: RolePermissions | None = None,
+) -> Grant | None:
     """Turn one ARM role assignment into a standing grant, or None if it is incomplete."""
 
     properties = assignment.get("properties") if isinstance(assignment.get("properties"), dict) else assignment
@@ -157,6 +369,30 @@ def assignment_grant(assignment: dict, role_name: str) -> Grant | None:
         role_name,
         Mechanism.GROUP,
         standing=True,
+        role=role,
+        condition=str(properties.get("condition") or ""),
+        role_definition_id=str(properties.get("roleDefinitionId") or ""),
+    )
+
+
+def role_permissions(definition: dict) -> RolePermissions:
+    """Read actions and data actions from an ARM role definition."""
+
+    properties = definition.get("properties") if isinstance(definition.get("properties"), dict) else definition
+    blocks = properties.get("permissions") if isinstance(properties.get("permissions"), list) else []
+
+    def collect(key: str) -> tuple[str, ...]:
+        found: list[str] = []
+        for block in blocks:
+            if isinstance(block, dict):
+                found.extend(str(value) for value in block.get(key) or () if value)
+        return tuple(found)
+
+    return RolePermissions(
+        actions=collect("actions"),
+        not_actions=collect("notActions"),
+        data_actions=collect("dataActions"),
+        not_data_actions=collect("notDataActions"),
     )
 
 
@@ -242,19 +478,23 @@ def _add_assignment(
     graph: TrustGraph,
     token: str,
     assignment: dict,
-    role_names: dict[str, str],
+    roles: dict[str, tuple[str, RolePermissions | None]],
     *,
     applies_to: str = "",
+    pim: str = "",
 ) -> None:
     properties = assignment.get("properties") if isinstance(assignment.get("properties"), dict) else {}
     definition = str(properties.get("roleDefinitionId") or "")
-    role_name = role_names.get(definition)
-    if role_name is None and definition:
-        role_name = _role_name(token, definition)
-        role_names[definition] = role_name
-    grant = assignment_grant(assignment, role_name or "")
+    known = roles.get(definition)
+    if known is None and definition:
+        known = _role_definition(token, definition)
+        roles[definition] = known
+    role_name, role = known if known is not None else ("", None)
+    grant = assignment_grant(assignment, role_name, role)
     if grant is None:
         return
+    if pim:
+        grant = replace(grant, standing=False, pim=pim, ends=str(properties.get("endDateTime") or ""))
     if grant.principal_id not in graph.principals:
         principal_type = assignment_principal_type(assignment).lower()
         if principal_type not in {"group", "foreigngroup"}:
@@ -316,10 +556,9 @@ def _subscription_ids(token: str) -> list[str]:
     configured = os.environ.get("ZT_AZURE_SUBSCRIPTION_ID", "").strip()
     if configured:
         return [configured]
-    payload = _arm(token, "GET", "/subscriptions?api-version=2020-01-01")
     found = []
-    for item in payload.get("value", []):
-        if isinstance(item, dict) and item.get("subscriptionId"):
+    for item in _arm_values(token, "/subscriptions?api-version=2020-01-01"):
+        if item.get("subscriptionId"):
             found.append(str(item["subscriptionId"]))
     if not found:
         raise ConnectorError("Azure read found no subscriptions.")
@@ -327,19 +566,48 @@ def _subscription_ids(token: str) -> list[str]:
 
 
 def _resource_graph(token: str, subscriptions: list[str]) -> list[dict]:
-    payload = _arm(
+    return _resource_graph_rows(
         token,
-        "POST",
-        "/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01",
         {
             "subscriptions": subscriptions,
             "query": "Resources | where isnotempty(identity) | project id, name, type, identity",
         },
     )
-    data = payload.get("data")
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-    return []
+
+
+def _resource_graph_rows(token: str, body: dict) -> list[dict]:
+    """Run a Resource Graph query and follow $skipToken until every page is read."""
+
+    rows: list[dict] = []
+    request = dict(body)
+    while True:
+        payload = _arm(
+            token,
+            "POST",
+            "/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01",
+            request,
+        )
+        data = payload.get("data")
+        if isinstance(data, list):
+            rows.extend(item for item in data if isinstance(item, dict))
+        skip = payload.get("$skipToken")
+        if not skip:
+            return rows
+        options = dict(request.get("options") or {})
+        options["$skipToken"] = skip
+        request = {**request, "options": options}
+
+
+def _arm_values(token: str, path: str) -> list[dict]:
+    """Read an ARM list and follow nextLink until every page is read."""
+
+    values: list[dict] = []
+    url = path
+    while url:
+        payload = _arm(token, "GET", url)
+        values.extend(item for item in payload.get("value", []) if isinstance(item, dict))
+        url = str(payload.get("nextLink") or "")
+    return values
 
 
 def _subscription_containers(
@@ -353,35 +621,23 @@ def _subscription_containers(
         body["managementGroups"] = [management_group]
     else:
         body["subscriptions"] = subscriptions or []
-    payload = _arm(
-        token,
-        "POST",
-        "/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01",
-        body,
-    )
-    data = payload.get("data")
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-    return []
+    return _resource_graph_rows(token, body)
 
 
 def _role_assignments(token: str, scope: str) -> list[dict]:
-    path = (
-        scope.rstrip("/")
-        + "/providers/Microsoft.Authorization/roleAssignments"
-        + "?api-version=2022-04-01&$filter=atScope()"
-    )
-    payload = _arm(token, "GET", path)
-    return [item for item in payload.get("value", []) if isinstance(item, dict)]
+    return _arm_values(token, _at_scope(scope, "roleAssignments", "2022-04-01"))
 
 
-def _role_name(token: str, definition_id: str) -> str:
+def _role_definition(token: str, definition_id: str) -> tuple[str, RolePermissions | None]:
     path = definition_id if definition_id.startswith("/") else "/" + definition_id
     if "api-version=" not in path:
         path = path + "?api-version=2022-04-01"
     payload = _arm(token, "GET", path)
     properties = payload.get("properties") if isinstance(payload.get("properties"), dict) else {}
-    return str(properties.get("roleName") or definition_id.rsplit("/", 1)[-1])
+    name = str(properties.get("roleName") or definition_id.rsplit("/", 1)[-1])
+    if not isinstance(properties.get("permissions"), list):
+        return name, None
+    return name, role_permissions(payload)
 
 
 def _arm(token: str, method: str, path: str, body: dict | None = None) -> dict:

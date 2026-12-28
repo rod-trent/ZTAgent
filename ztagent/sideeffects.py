@@ -75,9 +75,50 @@ def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) ->
         targets.append(identity.identity_resource_id)
     targets = [target for target in targets if target]
     notes: list[str] = []
+    policies: set[tuple[str, str]] = set()
     for grant in graph.grants.values():
         if after.grants.get(grant.id) == grant:
             continue
+        holder = graph.principals.get(grant.principal_id)
+        holder_name = holder.name if holder is not None else grant.principal_id
+        if grant.pim and after.grants.get(grant.id) is not None:
+            key = (grant.resource_id, grant.role_definition_id.rsplit("/", 1)[-1].lower() or grant.permission)
+            if key in policies:
+                continue
+            policies.add(key)
+            scope = graph.resources.get(grant.resource_id)
+            scope_name = scope.name if scope is not None else grant.resource_id
+            others = sorted(
+                {
+                    graph.principals[other.principal_id].name
+                    for other in graph.grants.values()
+                    if other.id != grant.id
+                    and other.pim
+                    and other.resource_id == grant.resource_id
+                    and _same_role(other, grant)
+                    and other.principal_id in graph.principals
+                }
+            )
+            if others:
+                notes.append(
+                    f"PIM settings apply to the role at a scope, not to one person. Requiring approval "
+                    f"to activate {grant.permission} on {scope_name} also applies to {', '.join(others)}."
+                )
+            continue
+        if holder is not None and holder.kind == PrincipalKind.GROUP and any(
+            graph.reaches(grant, target) for target in targets
+        ):
+            others = sorted(
+                graph.principals[member_id].name
+                for member_id in holder.member_ids
+                if member_id in graph.principals and member_id != packet.principal_id
+            )
+            text = (
+                f"This assignment is to the group {holder.name}. "
+                f"Removing it ends {grant.permission} for every member"
+            )
+            text += f", including {', '.join(others)}." if others else "."
+            notes.append(text)
         target_id = next(
             (target for target in targets if target != grant.resource_id and graph.reaches(grant, target)),
             None,
@@ -86,9 +127,7 @@ def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) ->
         if target_id is None or scope is None:
             continue
         target = graph.resources.get(target_id)
-        holder = graph.principals.get(grant.principal_id)
         target_name = target.name if target is not None else target_id
-        holder_name = holder.name if holder is not None else grant.principal_id
         text = (
             f"This assignment is at {scope_label(scope)}, above {target_name}. "
             f"Removing it ends {grant.permission} for {holder_name} on everything under {scope.name}"
@@ -139,14 +178,12 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
     }:
         return copy
     elif rule in {"managed_identity_use", "managed_identity_attach"} and packet.grant_id:
-        grant = copy.grants.get(packet.grant_id)
-        if grant is not None:
-            copy.grants[grant.id] = replace(grant, standing=False)
+        _end_live(copy, packet.grant_id)
         run_grant_id = packet.evidence.get("host_grant_id")
         if rule == "managed_identity_attach" and run_grant_id:
-            run_grant = copy.grants.get(run_grant_id)
-            if run_grant is not None:
-                copy.grants[run_grant.id] = replace(run_grant, standing=False)
+            _end_live(copy, run_grant_id)
+    elif rule == "unguarded_activation" and packet.grant_id:
+        _end_live(copy, packet.grant_id)
     elif rule == "stale_secret":
         principal = copy.principals[packet.principal_id]
         copy.principals[principal.id] = replace(principal, secret_age_days=0)
@@ -175,6 +212,31 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
         principal = copy.principals[packet.principal_id]
         copy.principals[principal.id] = replace(principal, attested=True)
     return copy
+
+
+def _same_role(first: Grant, second: Grant) -> bool:
+    if first.role_definition_id and second.role_definition_id:
+        return first.role_definition_id.rsplit("/", 1)[-1].lower() == second.role_definition_id.rsplit("/", 1)[-1].lower()
+    return first.permission == second.permission
+
+
+def _end_live(graph: TrustGraph, grant_id: str) -> None:
+    """A standing grant stops being standing.
+
+    A PIM grant gets approval required to activate. PIM settings belong to the
+    role at a scope, so every PIM grant of that role there changes with it.
+    """
+
+    grant = graph.grants.get(grant_id)
+    if grant is None:
+        return
+    if not grant.pim:
+        graph.grants[grant.id] = replace(grant, standing=False)
+        return
+    for other in list(graph.grants.values()):
+        if other.pim and other.resource_id == grant.resource_id and _same_role(other, grant):
+            controls = tuple(dict.fromkeys((*other.activation_controls, "approval")))
+            graph.grants[other.id] = replace(other, activation_controls=controls, activation_read=True)
 
 
 def _assign_accountability(graph: TrustGraph, packet: DecisionPacket) -> None:

@@ -7,6 +7,8 @@ owners inside the grace window are watch.
 
 from __future__ import annotations
 
+from typing import Callable
+
 from ztagent.models import (
     Disposition,
     Grant,
@@ -90,6 +92,9 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         standing = _standing_privileged_role(principal, grant, resource)
         if standing is not None:
             hits.append(standing)
+        unguarded = _unguarded_activation(principal, grant, resource)
+        if unguarded is not None:
+            hits.append(unguarded)
         expired = _expired_exception(principal, grant, resource)
         if expired is not None:
             hits.append(expired)
@@ -434,6 +439,37 @@ def _standing_privileged_role(
     )
 
 
+def _unguarded_activation(
+    principal: Principal, grant: Grant, resource: Resource
+) -> RuleHit | None:
+    if resource.kind != ResourceKind.DIRECTORY_ROLE:
+        return None
+    if not is_privileged(grant.permission):
+        return None
+    if grant.standing or not live_grant(grant):
+        return None
+    title = (
+        "Privileged role activation settings were not read"
+        if not grant.activation_read
+        else "Privileged role can be activated without approval or MFA"
+    )
+    held = "is eligible in PIM for" if grant.pim == "eligible" else "has activated"
+    return _hit(
+        rule_id="unguarded_activation",
+        scope="grant",
+        disposition=Disposition.APPROVE,
+        title=title,
+        summary=f"{principal.name} {held} {grant.permission}. {activation_sentence(grant)}".strip(),
+        action=f"Require approval or MFA to activate {grant.permission} in PIM.",
+        impact=_grant_impact(principal, grant, resource),
+        rollback=f"Restore the earlier PIM activation settings for {grant.permission}.",
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence={"pim": grant.pim, "activation": "unread" if not grant.activation_read else "unguarded"},
+    )
+
+
 def _expired_exception(principal: Principal, grant: Grant, resource: Resource) -> RuleHit | None:
     exception = grant.exception
     if exception is None or not exception.expired:
@@ -702,62 +738,142 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
     seen: set[str] = set()
     for host in hosts:
         for grant in graph.grants.values():
-            if not grant.standing or not graph.reaches(grant, host.id):
+            if not live_grant(grant) or not graph.reaches(grant, host.id):
                 continue
-            if not can_run_azure_resource(grant.permission):
-                continue
-            person = graph.principals.get(grant.principal_id)
-            if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
-                continue
-            if person.id in seen:
-                continue
-            seen.add(person.id)
-            assigned = graph.resource(grant.resource_id)
-            evidence = {
-                "person_id": person.id,
-                "identity_id": identity.id,
-                "identity_name": identity.name,
-                "host_resource_id": host.id,
-                "host_grant_id": grant.id,
-                "assignment_scope": assigned.id,
-                "data_grant_id": data_grant.id,
-                "data_permission": data_grant.permission,
-            }
-            if assigned.id != host.id:
-                evidence["inherited"] = "true"
-            if not capable:
-                evidence["watch_because"] = "narrow_managed_identity_access"
-            where = host.name if assigned.id == host.id else f"{assigned.name}, which reaches {host.name}"
-            hits.append(
-                _hit(
-                    rule_id="managed_identity_use",
-                    scope="principal",
-                    disposition=disposition,
-                    title="Person can use a managed identity through its Azure resource",
-                    summary=(
-                        f"{person.name} has standing {grant.permission} on {where}. "
-                        f"That lets {person.name} use {identity.name}, a managed identity. "
-                        f"Azure manages the identity's credentials, and an owner cannot add a secret to it. "
-                        f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
-                    ),
-                    action=(
-                        f"Remove {person.name}'s standing {grant.permission} on {assigned.name}, "
-                        f"or require approval before that Azure resource can use {identity.name}."
-                    ),
-                    impact=(
-                        f"{person.name} -> {host.name} -> {identity.name} -> {data_resource.name} "
-                        f"({data_resource.sensitivity.value}) via {data_grant.permission}"
-                    ),
-                    rollback=(
-                        f"Restore standing {grant.permission} on {assigned.name} for {person.name}."
-                    ),
-                    principal=person,
-                    grant=grant,
-                    resource=data_resource,
-                    evidence=evidence,
+            for person, group in _people_holding(graph, grant):
+                if person.id in seen:
+                    continue
+                how = access_for(graph, grant, host.id, person.id)
+                if not how:
+                    continue
+                seen.add(person.id)
+                hits.append(
+                    _use_hit(graph, identity, host, grant, person, group, how, data_grant, data_resource, capable, disposition)
                 )
-            )
     return hits
+
+
+def _people_holding(graph: TrustGraph, grant: Grant) -> list[tuple[Principal, Principal | None]]:
+    """The people a grant reaches: its holder, or every member of a group whose members were read."""
+
+    holder = graph.principals.get(grant.principal_id)
+    if holder is None:
+        return []
+    if holder.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
+        return [(holder, None)]
+    if holder.kind != PrincipalKind.GROUP or not holder.members_read:
+        return []
+    people = []
+    for member_id in holder.member_ids:
+        member = graph.principals.get(member_id)
+        if member is not None and member.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
+            people.append((member, holder))
+    return people
+
+
+def _use_hit(
+    graph: TrustGraph,
+    identity: Principal,
+    host: Resource,
+    grant: Grant,
+    person: Principal,
+    group: Principal | None,
+    how: str,
+    data_grant: Grant,
+    data_resource: Resource,
+    capable: bool,
+    disposition: Disposition,
+) -> RuleHit:
+    assigned = graph.resource(grant.resource_id)
+    evidence = {
+        "person_id": person.id,
+        "identity_id": identity.id,
+        "identity_name": identity.name,
+        "host_resource_id": host.id,
+        "host_grant_id": grant.id,
+        "assignment_scope": assigned.id,
+        "data_grant_id": data_grant.id,
+        "data_permission": data_grant.permission,
+    }
+    if assigned.id != host.id:
+        evidence["inherited"] = "true"
+    if group is not None:
+        evidence["group_id"] = group.id
+    if how != "run":
+        evidence["via"] = how
+    if grant.condition:
+        evidence["condition"] = "unevaluated"
+    if grant.pim:
+        evidence["pim"] = grant.pim
+        evidence["activation"] = "unread" if not grant.activation_read else "unguarded"
+    if not capable:
+        evidence["watch_because"] = "narrow_managed_identity_access"
+    where = host.name if assigned.id == host.id else f"{assigned.name}, which reaches {host.name}"
+    through = "" if group is None else f" through the group {group.name}"
+    holder = person.name if group is None else f"the group {group.name}"
+    if grant.pim == "eligible":
+        holds = f"{person.name} is eligible in PIM for {grant.permission} on {where}{through}. "
+    elif grant.pim == "activated":
+        until = f" until {grant.ends}" if grant.ends else ""
+        holds = f"{person.name} has {grant.permission} on {where}{through}, activated in PIM{until}. "
+    else:
+        holds = f"{person.name} has standing {grant.permission} on {where}{through}. "
+    pim = activation_sentence(grant) if grant.pim else ""
+    if how == "login":
+        lets = (
+            f"That role can sign in to {host.name}, and code there can request a token "
+            f"for {identity.name}, a managed identity. "
+        )
+    elif how == "assign_roles":
+        lets = (
+            f"That role can write role assignments, so {person.name} can give themselves "
+            f"a role that runs {host.name} and use {identity.name}, a managed identity. "
+        )
+    else:
+        lets = f"That lets {person.name} use {identity.name}, a managed identity. "
+    condition = "The assignment has a condition. The map did not evaluate it. " if grant.condition else ""
+    if grant.pim:
+        action = (
+            f"Require approval or MFA to activate {grant.permission} on {assigned.name} in PIM, "
+            + (
+                f"or remove {person.name}'s eligibility."
+                if group is None
+                else f"or remove {person.name} from {group.name}."
+            )
+        )
+        rollback = f"Restore the earlier PIM activation settings for {grant.permission} on {assigned.name}."
+    else:
+        action = (
+            f"Remove {person.name}'s standing {grant.permission} on {assigned.name}, "
+            f"or require approval before that Azure resource can use {identity.name}."
+            if group is None
+            else (
+                f"Remove the group {group.name}'s standing {grant.permission} on {assigned.name}, "
+                f"or remove {person.name} from {group.name}."
+            )
+        )
+        rollback = f"Restore standing {grant.permission} on {assigned.name} for {holder}."
+    return _hit(
+        rule_id="managed_identity_use",
+        scope="principal",
+        disposition=disposition,
+        title="Person can use a managed identity through its Azure resource",
+        summary=(
+            f"{holds}{pim}{lets}{condition}"
+            f"Azure manages the identity's credentials, and an owner cannot add a secret to it. "
+            f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
+        ),
+        action=action,
+        impact=(
+            f"{person.name} -> {host.name} -> {identity.name} -> {data_resource.name} "
+            f"({data_resource.sensitivity.value}) via {data_grant.permission}"
+        ),
+        rollback=rollback,
+        principal=person,
+        grant=grant,
+        resource=data_resource,
+        evidence=evidence,
+    )
 
 
 def can_assign_managed_identity(permission: str) -> bool:
@@ -813,6 +929,10 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
         }
         if not capable:
             evidence["watch_because"] = "narrow_managed_identity_access"
+        pim_grants = [grant for grant in (assign_grant, run_grant) if grant.pim]
+        if pim_grants:
+            evidence["pim"] = pim_grants[0].pim
+            evidence["activation"] = "unread" if not pim_grants[0].activation_read else "unguarded"
         hits.append(
             _hit(
                 rule_id="managed_identity_attach",
@@ -820,8 +940,10 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
                 disposition=disposition,
                 title="Person can attach a user-assigned identity where they can run code",
                 summary=(
-                    f"{person.name} can assign {identity.name} and has standing {run_grant.permission} "
-                    f"on {run_host.name}. A user-assigned identity can be attached to another resource. "
+                    f"{person.name} can assign {identity.name} and has {_held(run_grant)} "
+                    f"on {run_host.name}. "
+                    + (activation_sentence(pim_grants[0]) if pim_grants else "")
+                    + f"A user-assigned identity can be attached to another resource. "
                     f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
                 ),
                 action=(
@@ -845,17 +967,23 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
     return hits
 
 
+def _held(grant: Grant) -> str:
+    if grant.pim:
+        return f"{grant.permission}, {grant.pim} in PIM,"
+    return f"standing {grant.permission}"
+
+
 def _assign_grant(graph: TrustGraph, person_id: str, identity_resource: str | None) -> Grant | None:
     for grant in graph.grants.values():
-        if grant.principal_id != person_id or not grant.standing:
+        if grant.principal_id != person_id or not live_grant(grant):
             continue
-        if not can_assign_managed_identity(grant.permission):
+        if not can_assign_identity(grant):
             continue
         if identity_resource and (
             grant.resource_id == identity_resource or graph.reaches(grant, identity_resource)
         ):
             return grant
-        if identity_resource is None and can_assign_managed_identity(grant.permission):
+        if identity_resource is None:
             return grant
     return None
 
@@ -864,9 +992,9 @@ def _run_grant_elsewhere(
     graph: TrustGraph, person_id: str, current_hosts: set[str]
 ) -> tuple[Grant | None, Resource | None]:
     for grant in graph.grants.values():
-        if grant.principal_id != person_id or not grant.standing:
+        if grant.principal_id != person_id or not live_grant(grant):
             continue
-        if not can_run_azure_resource(grant.permission):
+        if access_for(graph, grant, grant.resource_id, person_id) not in {"run", "login"}:
             continue
         resource = graph.resources.get(grant.resource_id)
         if resource is None:
@@ -911,6 +1039,162 @@ def can_run_azure_resource(permission: str) -> bool:
     return any(token in lowered for token in ("/start/", "/restart/", "/runcommand/", "/redeploy/", "/poweroff/"))
 
 
+ROLE_ADMIN_ROLES = frozenset({"User Access Administrator", "Role Based Access Control Administrator"})
+LOGIN_ROLES = frozenset({"Virtual Machine Administrator Login", "Virtual Machine User Login"})
+ROLE_ASSIGNMENT_WRITE = "Microsoft.Authorization/roleAssignments/write"
+ASSIGN_IDENTITY = "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action"
+RUN_OPERATIONS = (
+    "write",
+    "runCommand/action",
+    "runCommands/write",
+    "extensions/write",
+    "start/action",
+    "restart/action",
+    "redeploy/action",
+    "powerOff/action",
+    "config/write",
+    "publish/action",
+)
+LOGIN_OPERATIONS = ("login/action", "loginAsAdmin/action")
+# Used when the map names a host without an ARM id, so its type is unknown.
+DEFAULT_HOST_TYPES = (
+    "Microsoft.Compute/virtualMachines",
+    "Microsoft.Compute/virtualMachineScaleSets",
+    "Microsoft.Web/sites",
+    "Microsoft.App/containerApps",
+    "Microsoft.ContainerInstance/containerGroups",
+    "Microsoft.Logic/workflows",
+    "Microsoft.Automation/automationAccounts",
+)
+
+
+def azure_resource_type(resource_id: str) -> str:
+    """Return the ARM type of a resource id, such as Microsoft.Compute/virtualMachines."""
+
+    parts = [part for part in resource_id.split("/") if part]
+    lowered = [part.lower() for part in parts]
+    if "providers" not in lowered:
+        return ""
+    tail = parts[lowered.index("providers") + 1 :]
+    if len(tail) < 2:
+        return ""
+    return "/".join([tail[0], *tail[1::2]])
+
+
+def azure_access(
+    grant: Grant,
+    resource_id: str,
+    blocked: Callable[[str, bool], bool] | None = None,
+) -> str:
+    """How a standing Azure assignment lets a person use what runs on the resource.
+
+    Returns "run", "login", "assign_roles", or "" when it does neither. The role's
+    actions decide when the map read them. Otherwise the role name decides.
+    `blocked(operation, data)` is true when a deny assignment stops that operation.
+    """
+
+    def open_(operation: str, data: bool = False) -> bool:
+        return blocked is None or not blocked(operation, data)
+
+    kind = azure_resource_type(resource_id)
+    types = (kind,) if kind else DEFAULT_HOST_TYPES
+    run_ops = [f"{item}/{operation}" for item in types for operation in RUN_OPERATIONS]
+    login_ops = [f"{item}/{operation}" for item in types for operation in LOGIN_OPERATIONS]
+    role = grant.role
+    if role is None:
+        if can_run_azure_resource(grant.permission):
+            ops = [grant.permission] if "/" in grant.permission else run_ops
+            if any(open_(op) for op in ops):
+                return "run"
+        if grant.permission in LOGIN_ROLES and any(open_(op, True) for op in login_ops):
+            return "login"
+        if grant.permission in ROLE_ADMIN_ROLES and open_(ROLE_ASSIGNMENT_WRITE):
+            return "assign_roles"
+        return ""
+    if any(role.allows(op) and open_(op) for op in run_ops):
+        return "run"
+    if any(role.allows_data(op) and open_(op, True) for op in login_ops):
+        return "login"
+    if role.allows(ROLE_ASSIGNMENT_WRITE) and open_(ROLE_ASSIGNMENT_WRITE):
+        return "assign_roles"
+    return ""
+
+
+def access_for(graph: TrustGraph, grant: Grant, resource_id: str, principal_id: str) -> str:
+    """azure_access, after the deny assignments on the resource for this principal and its groups."""
+
+    return azure_access(
+        grant,
+        resource_id,
+        lambda operation, data: graph.denied(resource_id, principal_id, operation, data),
+    )
+
+
+def can_assign_identity(grant: Grant) -> bool:
+    if grant.role is None:
+        return can_assign_managed_identity(grant.permission)
+    return grant.role.allows(ASSIGN_IDENTITY)
+
+
+ACTIVATION_GUARDS = frozenset({"approval", "mfa", "authentication_context"})
+CONTROL_WORDS = {
+    "approval": "approval",
+    "mfa": "MFA",
+    "authentication_context": "an authentication context",
+    "justification": "a justification",
+    "ticket": "a ticket number",
+}
+
+
+def activation_guarded(grant: Grant) -> bool:
+    """True when PIM settings were read and activation needs approval, MFA, or an authentication context."""
+
+    return grant.activation_read and bool(ACTIVATION_GUARDS & set(grant.activation_controls))
+
+
+def live_grant(grant: Grant) -> bool:
+    """Standing, or held in PIM where a person can activate it without approval or MFA."""
+
+    if grant.standing:
+        return True
+    return grant.pim in {"eligible", "activated"} and not activation_guarded(grant)
+
+
+def _join(words: list[str]) -> str:
+    if len(words) <= 1:
+        return "".join(words)
+    return ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def activation_phrase(grant: Grant) -> str:
+    """How PIM activation is controlled for the grant, as a phrase."""
+
+    if not grant.activation_read:
+        return "PIM activation settings for this role were not read"
+    words = [CONTROL_WORDS[item] for item in CONTROL_WORDS if item in grant.activation_controls]
+    if not words:
+        return "activation requires nothing"
+    return "activation requires " + _join(words)
+
+
+def activation_sentence(grant: Grant) -> str:
+    """Why a PIM grant counts as live, as a sentence."""
+
+    if not grant.activation_read:
+        return (
+            "PIM activation settings for this role were not read, so the map cannot show "
+            "that activation needs approval or MFA. "
+        )
+    others = [CONTROL_WORDS[item] for item in ("justification", "ticket") if item in grant.activation_controls]
+    text = "Activation needs no approval or MFA"
+    if others:
+        text += f", only {_join(others)}"
+    text += "."
+    if grant.activation_max:
+        text += f" An activation lasts up to {grant.activation_max}."
+    return text + " "
+
+
 def map_read_gaps(graph: TrustGraph) -> list[str]:
     """What the map still has not read for a managed identity that holds access."""
 
@@ -932,20 +1216,22 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
             holder = graph.principals.get(grant.principal_id)
             if holder is None or holder.kind != PrincipalKind.GROUP or holder.members_read:
                 continue
-            if not grant.standing or not can_run_azure_resource(grant.permission):
+            if not live_grant(grant):
                 continue
-            if any(graph.reaches(grant, host.id) for host in hosts):
+            if any(
+                graph.reaches(grant, host.id) and access_for(graph, grant, host.id, holder.id) for host in hosts
+            ):
                 notes.append(
                     f"{principal.name}: {grant.permission} is assigned to a group. Membership was not checked."
                 )
         for grant in graph.grants.values():
-            if not grant.standing or not can_run_azure_resource(grant.permission):
+            if not live_grant(grant):
                 continue
             assigned = graph.resources.get(grant.resource_id)
             if assigned is None:
                 continue
             for host in hosts:
-                if not graph.reaches(grant, host.id):
+                if not graph.reaches(grant, host.id) or not azure_access(grant, host.id):
                     continue
                 if not graph.covers(grant.resource_id, host.id):
                     notes.append(
@@ -958,6 +1244,9 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
                         f"The subscriptions under it were not read."
                     )
                 break
+        for host in hosts:
+            for item in host.unread:
+                notes.append(f"{principal.name}: {item} on {host.name} were not read.")
     return notes
 
 
@@ -1075,9 +1364,16 @@ def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> li
         holder = graph.principals.get(grant.principal_id)
         if holder is None or holder.kind != PrincipalKind.GROUP or holder.members_read:
             continue
-        if not grant.standing or not can_run_azure_resource(grant.permission):
+        if not live_grant(grant):
             continue
-        host = next((item for item in hosts if graph.reaches(grant, item.id)), None)
+        host = next(
+            (
+                item
+                for item in hosts
+                if graph.reaches(grant, item.id) and access_for(graph, grant, item.id, holder.id)
+            ),
+            None,
+        )
         if host is None:
             continue
         assigned = graph.resource(grant.resource_id)
@@ -1132,7 +1428,7 @@ def unread_host_hides_run_grant(graph: TrustGraph, grant: Grant) -> bool:
     Contributor grant can still be the path even though the link is missing.
     """
 
-    if not grant.standing or not can_run_azure_resource(grant.permission):
+    if not live_grant(grant) or not azure_access(grant, grant.resource_id):
         return False
     person = graph.principals.get(grant.principal_id)
     if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:

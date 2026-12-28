@@ -60,6 +60,7 @@ RULE_POINTS = {
     "fresh_broad_agent_tool": 12,
     "broad_data_consent": 6,
     "standing_privileged_role": 8,
+    "unguarded_activation": 6,
     "expired_exception": 6,
     "stale_secret": 4,
     "unowned_principal": 4,

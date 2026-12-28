@@ -6,12 +6,14 @@ from typing import Any
 
 from ztagent.models import (
     AccessException,
+    DenyRule,
     Grant,
     Mechanism,
     Principal,
     PrincipalKind,
     Resource,
     ResourceKind,
+    RolePermissions,
     Sensitivity,
     TrustGraph,
 )
@@ -49,6 +51,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 host_resource_ids=tuple(str(host) for host in item.get("host_resource_ids") or ()),
                 identity_resource_id=item.get("identity_resource_id"),
                 members_read=bool(item.get("members_read", True)),
+                member_ids=tuple(str(member) for member in item.get("member_ids") or ()),
             )
         )
     for item in raw.get("resources", []):
@@ -61,6 +64,18 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 owner_id=item.get("owner_id"),
                 parent_id=item.get("parent_id"),
                 children_read=bool(item.get("children_read", True)),
+                denies=tuple(
+                    DenyRule(
+                        id=str(rule["id"]),
+                        name=str(rule.get("name") or rule["id"]),
+                        permissions=_role_from_dict(rule.get("permissions")) or RolePermissions(),
+                        principal_ids=tuple(str(value) for value in rule.get("principal_ids") or ()),
+                        exclude_ids=tuple(str(value) for value in rule.get("exclude_ids") or ()),
+                    )
+                    for rule in item.get("denies") or ()
+                    if isinstance(rule, dict) and rule.get("id")
+                ),
+                unread=tuple(str(value) for value in item.get("unread") or ()),
             )
         )
     for item in raw.get("grants", []):
@@ -84,9 +99,37 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                     expired=bool(exception["expired"]),
                 ),
                 applies_to=tuple(str(target) for target in item.get("applies_to") or ()),
+                role=_role_from_dict(item.get("role")),
+                condition=str(item.get("condition") or ""),
+                pim=str(item.get("pim") or ""),
+                ends=str(item.get("ends") or ""),
+                role_definition_id=str(item.get("role_definition_id") or ""),
+                activation_controls=tuple(str(value) for value in item.get("activation_controls") or ()),
+                activation_read=bool(item.get("activation_read", False)),
+                activation_max=str(item.get("activation_max") or ""),
             )
         )
     return graph
+
+
+def _role_to_dict(role: RolePermissions) -> dict[str, Any]:
+    return {
+        "actions": list(role.actions),
+        "not_actions": list(role.not_actions),
+        "data_actions": list(role.data_actions),
+        "not_data_actions": list(role.not_data_actions),
+    }
+
+
+def _role_from_dict(raw: Any) -> RolePermissions | None:
+    if not isinstance(raw, dict):
+        return None
+    return RolePermissions(
+        actions=tuple(str(value) for value in raw.get("actions") or ()),
+        not_actions=tuple(str(value) for value in raw.get("not_actions") or ()),
+        data_actions=tuple(str(value) for value in raw.get("data_actions") or ()),
+        not_data_actions=tuple(str(value) for value in raw.get("not_data_actions") or ()),
+    )
 
 
 def latest_graph(events: list) -> TrustGraph | None:
@@ -118,6 +161,7 @@ def _principal(item: Principal) -> dict[str, Any]:
         "host_resource_ids": list(item.host_resource_ids),
         "identity_resource_id": item.identity_resource_id,
         "members_read": item.members_read,
+        "member_ids": list(item.member_ids),
     }
 
 
@@ -130,6 +174,17 @@ def _resource(item: Resource) -> dict[str, Any]:
         "owner_id": item.owner_id,
         "parent_id": item.parent_id,
         "children_read": item.children_read,
+        "denies": [
+            {
+                "id": rule.id,
+                "name": rule.name,
+                "permissions": _role_to_dict(rule.permissions),
+                "principal_ids": list(rule.principal_ids),
+                "exclude_ids": list(rule.exclude_ids),
+            }
+            for rule in item.denies
+        ],
+        "unread": list(item.unread),
     }
 
 
@@ -144,7 +199,16 @@ def _grant(item: Grant) -> dict[str, Any]:
         "created_days_ago": item.created_days_ago,
         "last_used_days": item.last_used_days,
         "applies_to": list(item.applies_to),
+        "condition": item.condition,
+        "pim": item.pim,
+        "ends": item.ends,
+        "role_definition_id": item.role_definition_id,
+        "activation_controls": list(item.activation_controls),
+        "activation_read": item.activation_read,
+        "activation_max": item.activation_max,
     }
+    if item.role is not None:
+        payload["role"] = _role_to_dict(item.role)
     if item.exception is not None:
         payload["exception"] = {
             "reason": item.exception.reason,

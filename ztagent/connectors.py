@@ -3,7 +3,8 @@
 The default source is the Contoso fixture. When ZT_GRAPH_TENANT, ZT_GRAPH_CLIENT_ID,
 and ZT_GRAPH_CLIENT_SECRET are set, the cartographer identity reads Microsoft Graph.
 When ZT_AZURE_CLIENT_ID and ZT_AZURE_CLIENT_SECRET are also set, the same map reads
-Azure hosts and RBAC, including assignments inherited from a subscription or resource group.
+Azure hosts and RBAC, including assignments inherited from a management group, subscription,
+or resource group, deny assignments, PIM, and the members of groups that hold access.
 """
 
 from __future__ import annotations
@@ -82,6 +83,7 @@ def read_estate() -> MappedEstate:
 
         if azure_configured():
             read_azure(graph)
+            read_group_members(graph, _graph_token())
     else:
         graph = contoso()
         source = "contoso-fixture"
@@ -218,6 +220,56 @@ def _read_app_roles(graph: TrustGraph, token: str) -> None:
                     standing=True,
                 )
             )
+
+
+def read_group_members(graph: TrustGraph, token: str) -> None:
+    """Read every member of each group that holds Azure access, including nested groups."""
+
+    for group in list(graph.principals.values()):
+        if group.kind != PrincipalKind.GROUP or group.members_read:
+            continue
+        try:
+            details = _graph_get(token, f"/groups/{group.id}?$select=id,displayName")
+            members = _graph_list(
+                token,
+                f"/groups/{group.id}/transitiveMembers?$select=id,displayName,userType",
+            )
+        except ConnectorError:
+            continue
+        apply_group_members(graph, group.id, str(details.get("displayName") or ""), members)
+
+
+def apply_group_members(graph: TrustGraph, group_id: str, name: str, members: list[dict]) -> None:
+    """Record a group's members. A user who is not on the map yet is added as a person."""
+
+    member_ids: list[str] = []
+    for member in members:
+        member_id = str(member.get("id") or "")
+        if not member_id:
+            continue
+        kind = str(member.get("@odata.type") or "").lower()
+        if member_id not in graph.principals:
+            if kind.endswith("group"):
+                continue
+            if not kind.endswith("user"):
+                continue
+            person_kind = (
+                PrincipalKind.GUEST
+                if str(member.get("userType") or "").lower() == "guest"
+                else PrincipalKind.HUMAN
+            )
+            graph.add_principal(
+                Principal(id=member_id, name=str(member.get("displayName") or member_id), kind=person_kind)
+            )
+        if member_id not in member_ids and graph.principals[member_id].kind != PrincipalKind.GROUP:
+            member_ids.append(member_id)
+    group = graph.principals[group_id]
+    graph.principals[group_id] = replace(
+        group,
+        name=name or group.name,
+        members_read=True,
+        member_ids=tuple(member_ids),
+    )
 
 
 def app_role_permission(role_id: str, roles: dict[str, str]) -> str:

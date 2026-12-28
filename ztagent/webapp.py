@@ -125,6 +125,7 @@ def payload(events, state) -> dict:
                 "resource_name": path.resource_name,
                 "permission": path.permission,
                 "standing": path.standing,
+                "activation": path.activation,
             }
             for path in assess(latest_graph(events) or contoso()).clear_paths
         ]

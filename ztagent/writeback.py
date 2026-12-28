@@ -107,6 +107,15 @@ def _graph_write(rule_id: str, packet: dict | None, principal_id: str) -> str:
                 {"@odata.id": f"https://graph.microsoft.com/v1.0/directoryObjects/{person_id}"},
             )
             return f"Assigned owner {person_id} to {owned_id}."
+    if rule_id == "unguarded_activation" or (
+        rule_id in {"managed_identity_use", "managed_identity_attach"}
+        and packet is not None
+        and (packet.get("evidence") or {}).get("pim")
+    ):
+        return (
+            "This access is held in PIM. Require approval or MFA for activation in the PIM role "
+            "settings, or remove the eligibility there. The live settings were not changed."
+        )
     if rule_id in {"managed_identity_use", "managed_identity_attach"} and grant_id:
         from ztagent.azure import azure_configured, delete_role_assignment
 

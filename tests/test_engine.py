@@ -307,6 +307,275 @@ class CharterTests(unittest.TestCase):
         direct = next(item for item in assess(contoso()).packets if item.id == "managed_identity_use:p-ada:p-etl")
         self.assertEqual(direct.side_effects.wider_scope, "")
 
+    def test_a_role_ranks_by_what_it_allows_on_the_host(self) -> None:
+        from dataclasses import replace
+
+        from ztagent.models import RolePermissions
+
+        vm = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/etl"
+
+        def run(name: str, role: RolePermissions, condition: str = ""):
+            graph = contoso()
+            host = graph.resources.pop("r-etl-host")
+            graph.resources[vm] = replace(host, id=vm)
+            etl = graph.principal("p-etl")
+            graph.principals[etl.id] = replace(etl, host_resource_id=vm, host_resource_ids=(vm,))
+            grant = graph.grants["g-ada-etl-host"]
+            graph.grants[grant.id] = replace(
+                grant, resource_id=vm, permission=name, role=role, condition=condition
+            )
+            result = assess(graph)
+            packet = next(
+                (item for item in result.packets if item.id == "managed_identity_use:p-ada:p-etl"),
+                None,
+            )
+            return packet, [path.grant_id for path in result.clear_paths]
+
+        packet, clear = run(
+            "Key Vault Contributor",
+            RolePermissions(actions=("Microsoft.KeyVault/*", "Microsoft.Resources/deployments/*")),
+        )
+        self.assertIsNone(packet)
+        self.assertIn("g-ada-etl-host", clear)
+
+        packet, _clear = run(
+            "ETL Operator",
+            RolePermissions(actions=("Microsoft.Compute/virtualMachines/runCommand/action",)),
+        )
+        self.assertIsNotNone(packet)
+
+        packet, _clear = run(
+            "Virtual Machine Administrator Login",
+            RolePermissions(data_actions=("Microsoft.Compute/virtualMachines/loginAsAdmin/action",)),
+        )
+        self.assertEqual(packet.evidence.get("via"), "login")
+        self.assertIn("request a token", packet.summary)
+
+        packet, _clear = run(
+            "User Access Administrator",
+            RolePermissions(actions=("*/read", "Microsoft.Authorization/*")),
+            condition="@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ...",
+        )
+        self.assertEqual(packet.evidence.get("via"), "assign_roles")
+        self.assertIn("write role assignments", packet.summary)
+        self.assertIn("did not evaluate", packet.summary)
+
+        packet, _clear = run(
+            "Contributor",
+            RolePermissions(actions=("*",), not_actions=("Microsoft.Authorization/*/Write",)),
+        )
+        self.assertIsNotNone(packet)
+        self.assertNotIn("via", packet.evidence)
+
+        packet, clear = run("Reader", RolePermissions(actions=("*/read",)))
+        self.assertIsNone(packet)
+
+    def test_a_deny_assignment_closes_the_path_unless_it_excludes_the_person(self) -> None:
+        from dataclasses import replace
+
+        from ztagent.azure import deny_rule
+        from ztagent.models import EVERYONE
+
+        def with_deny(**props):
+            graph = contoso()
+            rule = deny_rule({"id": "deny-1", "properties": {"scope": "r-etl-host", **props}}, "r-etl-host")
+            host = graph.resource("r-etl-host")
+            graph.resources[host.id] = replace(host, denies=() if rule is None else (rule,))
+            return {item.id for item in assess(graph).packets}
+
+        everyone = {"permissions": [{"actions": ["*"]}], "principals": [{"id": EVERYONE}]}
+        self.assertNotIn("managed_identity_use:p-ada:p-etl", with_deny(**everyone))
+        self.assertIn(
+            "managed_identity_use:p-ada:p-etl",
+            with_deny(**everyone, excludePrincipals=[{"id": "p-ada"}]),
+        )
+        self.assertIn(
+            "managed_identity_use:p-ada:p-etl",
+            with_deny(
+                permissions=[{"actions": ["Microsoft.Compute/virtualMachines/write"]}],
+                principals=[{"id": "p-ada"}],
+            ),
+        )
+        self.assertIn(
+            "managed_identity_use:p-ada:p-etl",
+            with_deny(**{**everyone, "scope": "/subscriptions/s"}, doNotApplyToChildScopes=True),
+        )
+
+    def test_a_pim_role_is_clear_only_when_activation_needs_approval_or_mfa(self) -> None:
+        from dataclasses import replace
+
+        from ztagent.azure import mark_activations
+
+        def eligible(**settings):
+            graph = contoso()
+            grant = graph.grants["g-ada-etl-host"]
+            graph.grants[grant.id] = replace(grant, standing=False, pim="eligible", **settings)
+            return assess(graph)
+
+        guarded = eligible(activation_controls=("mfa", "justification"), activation_read=True)
+        self.assertNotIn("managed_identity_use:p-ada:p-etl", {item.id for item in guarded.packets})
+        clear = {path.grant_id: path for path in guarded.clear_paths}
+        self.assertFalse(clear["g-ada-etl-host"].standing)
+        self.assertEqual(clear["g-ada-etl-host"].activation, "activation requires MFA and a justification")
+
+        loose = eligible(activation_controls=("justification",), activation_read=True, activation_max="8 hours")
+        packet = next(item for item in loose.packets if item.id == "managed_identity_use:p-ada:p-etl")
+        self.assertIn("is eligible in PIM for Contributor", packet.summary)
+        self.assertIn("Activation needs no approval or MFA, only a justification.", packet.summary)
+        self.assertIn("up to 8 hours", packet.summary)
+        self.assertEqual(packet.evidence["activation"], "unguarded")
+        self.assertTrue(packet.action.startswith("Require approval or MFA to activate Contributor"))
+        self.assertNotIn("g-ada-etl-host", [path.grant_id for path in loose.clear_paths])
+        self.assertIn("managed_identity_use:p-ada:p-etl", packet.side_effects.closes)
+
+        unread = eligible()
+        packet = next(item for item in unread.packets if item.id == "managed_identity_use:p-ada:p-etl")
+        self.assertIn("PIM activation settings for this role were not read", packet.summary)
+        self.assertEqual(packet.evidence["activation"], "unread")
+
+        activated = contoso()
+        mark_activations(
+            activated,
+            [
+                {
+                    "properties": {
+                        "assignmentType": "Activated",
+                        "originRoleAssignmentId": "g-ada-etl-host",
+                        "endDateTime": "2026-12-28T09:00:00Z",
+                    }
+                }
+            ],
+        )
+        marked = activated.grants["g-ada-etl-host"]
+        self.assertEqual((marked.standing, marked.pim), (False, "activated"))
+        packet = next(item for item in assess(activated).packets if item.id == "managed_identity_use:p-ada:p-etl")
+        self.assertIn("activated in PIM until 2026-12-28T09:00:00Z", packet.summary)
+        activated.grants[marked.id] = replace(marked, activation_controls=("approval",), activation_read=True)
+        self.assertNotIn("managed_identity_use:p-ada:p-etl", {item.id for item in assess(activated).packets})
+
+    def test_pim_settings_are_parsed_from_the_role_management_policy(self) -> None:
+        from ztagent.azure import activation_policy, policy_rules
+
+        assignments = [
+            {
+                "properties": {
+                    "roleDefinitionId": "/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/AAA",
+                    "policyId": "/subscriptions/s/providers/Microsoft.Authorization/roleManagementPolicies/p1",
+                    "effectiveRules": [
+                        {
+                            "id": "Approval_EndUser_Assignment",
+                            "ruleType": "RoleManagementPolicyApprovalRule",
+                            "setting": {"isApprovalRequired": False},
+                        },
+                        {
+                            "id": "Enablement_EndUser_Assignment",
+                            "ruleType": "RoleManagementPolicyEnablementRule",
+                            "enabledRules": ["Justification", "MultiFactorAuthentication"],
+                        },
+                        {
+                            "id": "Expiration_EndUser_Assignment",
+                            "ruleType": "RoleManagementPolicyExpirationRule",
+                            "maximumDuration": "PT8H",
+                        },
+                    ],
+                }
+            }
+        ]
+        rules, policy_id = policy_rules(assignments, "/providers/Microsoft.Authorization/roleDefinitions/aaa")
+        self.assertTrue(policy_id.endswith("/p1"))
+        self.assertEqual(activation_policy(rules), (("mfa", "justification"), "8 hours"))
+        self.assertEqual(policy_rules(assignments, "/providers/x/roleDefinitions/bbb"), (None, ""))
+        self.assertEqual(
+            activation_policy(
+                [
+                    {"id": "approval_enduser_assignment", "setting": {"isApprovalRequired": True}},
+                    {"id": "AuthenticationContext_EndUser_Assignment", "isEnabled": True, "claimValue": "c1"},
+                ]
+            ),
+            (("approval", "authentication_context"), ""),
+        )
+
+    def test_pim_settings_that_fail_to_read_leave_the_role_unread(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        from ztagent import azure
+        from ztagent.connectors import ConnectorError
+
+        graph = contoso()
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, standing=False, pim="eligible", role_definition_id="/x/roleDefinitions/r1")
+        with mock.patch.object(azure, "_arm_values", side_effect=ConnectorError("403")):
+            azure.read_activation_policies(graph, "token")
+        self.assertFalse(graph.grants[grant.id].activation_read)
+
+        rules = [{"id": "Approval_EndUser_Assignment", "setting": {"isApprovalRequired": True}}]
+        with mock.patch.object(
+            azure,
+            "_arm_values",
+            return_value=[{"properties": {"roleDefinitionId": "/y/roleDefinitions/R1", "policyId": "/p"}}],
+        ), mock.patch.object(azure, "_arm", return_value={"properties": {"effectiveRules": rules}}) as arm:
+            azure.read_activation_policies(graph, "token")
+        self.assertEqual(arm.call_args.args[2], "/p?api-version=2020-10-01")
+        read = graph.grants[grant.id]
+        self.assertEqual((read.activation_read, read.activation_controls), (True, ("approval",)))
+
+    def test_a_pim_setting_change_names_the_others_who_hold_the_role(self) -> None:
+        from dataclasses import replace
+
+        graph = contoso()
+        grant = graph.grants["g-ada-etl-host"]
+        graph.grants[grant.id] = replace(grant, standing=False, pim="eligible", activation_read=True)
+        graph.add_principal(Principal(id="u-ben", name="Ben Ortiz", kind=PrincipalKind.HUMAN))
+        graph.add_grant(
+            replace(graph.grants[grant.id], id="g-ben-etl-host", principal_id="u-ben")
+        )
+        packet = next(
+            item for item in assess(graph).packets if item.id == "managed_identity_use:p-ada:p-etl"
+        )
+        self.assertIn("PIM settings apply to the role at a scope", packet.side_effects.wider_scope)
+        self.assertIn("also applies to Ben Ortiz", packet.side_effects.wider_scope)
+        self.assertIn("managed_identity_use:u-ben:p-etl", packet.side_effects.closes)
+
+    def test_an_entra_role_that_activates_without_approval_ranks(self) -> None:
+        from dataclasses import replace
+
+        graph = contoso()
+        clear = {path.grant_id: path for path in assess(graph).clear_paths}
+        self.assertEqual(clear["g-ada-ga"].activation, "activation requires approval, MFA and a justification")
+        grant = graph.grants["g-ada-ga"]
+        graph.grants[grant.id] = replace(grant, activation_controls=("justification",))
+        packet = next(item for item in assess(graph).packets if item.id == "unguarded_activation:g-ada-ga")
+        self.assertEqual(packet.title, "Privileged role can be activated without approval or MFA")
+        self.assertTrue(packet.ai_reachable)
+        self.assertIn("unguarded_activation:g-ada-ga", packet.side_effects.closes)
+
+    def test_group_members_are_ranked_once_membership_is_read(self) -> None:
+        from ztagent.connectors import apply_group_members
+
+        graph = contoso()
+        graph.grants.pop("g-ada-etl-host")
+        graph.add_principal(Principal(id="g-ops", name="g-ops", kind=PrincipalKind.GROUP, members_read=False))
+        graph.add_grant(Grant("g-ops-etl-host", "g-ops", "r-etl-host", "Contributor", Mechanism.GROUP, standing=True))
+        apply_group_members(
+            graph,
+            "g-ops",
+            "ETL Operators",
+            [
+                {"id": "p-ada", "@odata.type": "#microsoft.graph.user"},
+                {"id": "u-ben", "@odata.type": "#microsoft.graph.user", "displayName": "Ben Ortiz"},
+                {"id": "g-nested", "@odata.type": "#microsoft.graph.group"},
+            ],
+        )
+        packets = {item.id: item for item in assess(graph).packets}
+        self.assertNotIn("managed_identity_group_unread:g-ops-etl-host:p-etl", packets)
+        ada = packets["managed_identity_use:p-ada:p-etl"]
+        self.assertIn("managed_identity_use:u-ben:p-etl", packets)
+        self.assertIn("through the group ETL Operators", ada.summary)
+        self.assertEqual(ada.evidence.get("group_id"), "g-ops")
+        self.assertIn("including Ben Ortiz", ada.side_effects.wider_scope)
+        self.assertNotIn("g-nested", graph.principals)
+
     def test_a_read_action_does_not_run_the_azure_resource(self) -> None:
         from dataclasses import replace
 

@@ -50,6 +50,8 @@ def render(
         lines.append("  None")
     for path in assessment.clear_paths:
         posture = "standing" if path.standing else "just-in-time"
+        if path.activation:
+            posture = f"{posture}, {path.activation}"
         lines.append(
             f"  {path.grant_id}  {path.principal_name} -> {path.resource_name}  "
             f"{path.permission}  {posture}"
@@ -93,6 +95,7 @@ def to_json(
                 "resource_name": path.resource_name,
                 "permission": path.permission,
                 "standing": path.standing,
+                "activation": path.activation,
             }
             for path in assessment.clear_paths
         ],
