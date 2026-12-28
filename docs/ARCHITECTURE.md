@@ -30,13 +30,27 @@ The recommendation on a gap is still `auto`, `approve`, or `watch`. That is the 
 
 Thresholds are constants in `ztagent/policy.py`.
 
-A path is **cold** when it is at least 90 days old and has not been used for 90 days. A grant created this week is drift, even with no use yet, and it stays on approve. A secret older than 90 days is rotated when the principal is still in use, and disabled when the principal is cold. An ownerless non-human principal has 14 days to gain an owner before a sensitive path becomes an approve packet. An AI agent is accountable when it has a sponsor. A sponsor answers for the agent and cannot add its credentials. An owner can.
+A path is **cold** when it is at least 90 days old and its last recorded use is at least 90 days ago. If the map did not read the age or the last use, the path is not cold. A grant created this week is drift, even with no use yet, and it stays on approve. A secret older than 90 days is rotated when the principal is still in use, and disabled when the principal is cold. An ownerless non-human principal has 14 days to gain an owner before a sensitive path becomes an approve packet. If its age was not read, it does not get those 14 days. Microsoft answers for the applications it publishes, so they need no owner in the tenant. An AI agent is accountable when it has a sponsor. A sponsor answers for the agent and cannot add its credentials. An owner can.
 
 | Recommendation | What the agent tells the person |
 | --- | --- |
 | Auto | Expired exception. Cold standing privileged role. Cold broad consent on high or critical data. Cold secret past 90 days. The agent recommends authorizing the change. |
 | Approve | Live versions of those gaps. Agent using a person's delegated grants. Broad agent tool opened within 7 days. Sensitive access without attestation. Ownerless non-human past 14 days that can reach sensitive or broad access. |
 | Watch | Ownerless non-human still inside 14 days, or an older ownerless principal with no sensitive path. |
+
+An age or a last use that was not read is `None`, not zero. A path with no age is not drift, and a path with no last use is not unused. On a tenant, the map reads these dates:
+
+| Date | Where it comes from |
+| --- | --- |
+| When an application was added | `createdDateTime` on the service principal. Microsoft does not document it there, so it is a separate read. If it is refused or empty, the app registration's `createdDateTime` is used |
+| When a permission was granted | `createdDateTime` on the app role assignment |
+| When an Entra role was assigned | `startDateTime` on the PIM schedule instance, because the role assignment has no date |
+| When an Azure role was assigned | `createdOn` on the role assignment |
+| How old a client secret is | The oldest `startDateTime` in `passwordCredentials` on the app registration, leaving out expired secrets |
+
+The map does not read when an application, a permission, or a role was last used. So on a tenant nothing is recommended for removal as unused, and the finding says the map has no record of the last use. Julien Ly found both halves of this by replaying responses from his tenant: ages that were never read, and a role that would have been called unused once they were.
+
+An application is Microsoft's when `appOwnerOrganizationId` is one of the two tenants Microsoft registers its own applications in. An owner is proposed only when that person already owns or sponsors something on the map. Otherwise the task names nobody, and write-back assigns nobody.
 
 The connector sets `AccessException.expired`. The engine does not parse the expiry date, so the clock and the timezone stay with the system that recorded the exception.
 

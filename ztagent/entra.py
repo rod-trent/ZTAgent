@@ -197,10 +197,16 @@ def mark_role_activations(graph: TrustGraph, instances: list[dict]) -> None:
         for item in instances
         if kind(item) == "activated" and key(item) not in assigned
     }
+    # A role assignment has no date of its own. PIM lists when each assigned one started.
+    ages = {key(item): connectors.days_since(item.get("startDateTime")) for item in instances if kind(item) == "assigned"}
     for grant in list(graph.grants.values()):
         found = (grant.principal_id, grant.resource_id)
-        if grant.mechanism == Mechanism.DIRECTORY_ROLE and grant.standing and found in ends:
+        if grant.mechanism != Mechanism.DIRECTORY_ROLE or not grant.standing:
+            continue
+        if found in ends:
             graph.grants[grant.id] = replace(grant, standing=False, pim="activated", ends=ends[found])
+        elif ages.get(found) is not None:
+            graph.grants[grant.id] = replace(grant, created_days_ago=ages[found])
 
 
 def read_conditional_access(graph: TrustGraph, token: str) -> None:
@@ -481,6 +487,7 @@ def _add_role(
             standing=not pim,
             pim=pim,
             ends=str(item.get("endDateTime") or "") if pim else "",
+            created_days_ago=connectors.days_since(item.get("startDateTime")),
             role_definition_id=role_id,
             powers=powers.get(role_id.lower()),
         )

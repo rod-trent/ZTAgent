@@ -121,7 +121,8 @@ class PolicyTests(unittest.TestCase):
     def test_cold_requires_age_and_disuse(self) -> None:
         self.assertFalse(is_cold(None, 89))
         self.assertFalse(is_cold(1, 400))
-        self.assertTrue(is_cold(None, 90))
+        self.assertFalse(is_cold(None, 400))
+        self.assertFalse(is_cold(400, None))
         self.assertTrue(is_cold(90, 90))
         self.assertFalse(is_cold(89, 90))
 
@@ -758,7 +759,8 @@ class CharterTests(unittest.TestCase):
 
         self.assertEqual(disposition(90, 90), Disposition.AUTO)
         self.assertEqual(disposition(90, 89), Disposition.APPROVE)
-        self.assertEqual(disposition(89, None), Disposition.APPROVE)
+        self.assertEqual(disposition(89, 90), Disposition.APPROVE)
+        self.assertEqual(disposition(400, None), Disposition.APPROVE)
 
     def test_drift_window_suppresses_duplicate_broad_rule(self) -> None:
         def rules(created: int) -> set[str]:

@@ -69,7 +69,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 uses_human_delegation=bool(item.get("uses_human_delegation", False)),
                 secret_age_days=item.get("secret_age_days"),
                 last_used_days=item.get("last_used_days"),
-                created_days_ago=int(item.get("created_days_ago", 0)),
+                created_days_ago=item.get("created_days_ago"),
                 host_resource_id=item.get("host_resource_id"),
                 identity_scope=item.get("identity_scope"),
                 rbac_read=bool(item.get("rbac_read", True)),
@@ -85,6 +85,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 registration_id=str(item.get("registration_id") or ""),
                 registration_owner_ids=tuple(str(owner) for owner in item.get("registration_owner_ids") or ()),
                 app_roles=tuple(str(value) for value in item.get("app_roles") or ()),
+                microsoft=bool(item.get("microsoft", False)),
             )
         )
     for item in raw.get("resources", []):
@@ -121,7 +122,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 permission=str(item["permission"]),
                 mechanism=Mechanism(str(item["mechanism"])),
                 standing=bool(item.get("standing", True)),
-                created_days_ago=int(item.get("created_days_ago", 0)),
+                created_days_ago=item.get("created_days_ago"),
                 last_used_days=item.get("last_used_days"),
                 exception=None
                 if not isinstance(exception, dict)
@@ -189,6 +190,7 @@ def _principal(item: Principal) -> dict[str, Any]:
         "secret_age_days": item.secret_age_days,
         "last_used_days": item.last_used_days,
         "created_days_ago": item.created_days_ago,
+        "microsoft": item.microsoft,
         "host_resource_id": item.host_resource_id,
         "identity_scope": item.identity_scope,
         "rbac_read": item.rbac_read,

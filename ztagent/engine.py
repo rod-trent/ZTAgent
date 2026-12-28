@@ -272,8 +272,9 @@ def _evidence(hit: RuleHit) -> dict[str, str]:
         "strong_auth": str(principal.strong_auth).lower(),
         "attested": str(principal.attested).lower(),
         "uses_human_delegation": str(principal.uses_human_delegation).lower(),
-        "principal_created_days_ago": str(principal.created_days_ago),
     }
+    if principal.created_days_ago is not None:
+        data["principal_created_days_ago"] = str(principal.created_days_ago)
     if principal.owner_id is not None:
         data["owner_id"] = principal.owner_id
     if principal.sponsor_id is not None:
@@ -287,7 +288,8 @@ def _evidence(hit: RuleHit) -> dict[str, str]:
         data["permission"] = grant.permission
         data["mechanism"] = grant.mechanism.value
         data["standing"] = str(grant.standing).lower()
-        data["created_days_ago"] = str(grant.created_days_ago)
+        if grant.created_days_ago is not None:
+            data["created_days_ago"] = str(grant.created_days_ago)
         if grant.last_used_days is not None:
             data["last_used_days"] = str(grant.last_used_days)
         if grant.exception is not None:

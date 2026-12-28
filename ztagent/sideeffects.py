@@ -80,6 +80,11 @@ def side_effects(graph: TrustGraph, packet: DecisionPacket, rank) -> SideEffects
     if packet.rule_id in _MANY_WAYS and packet.id in later:
         moved = summary if closes or opens or deltas else ""
         summary = f"This finding stays, because another path reaches the same access. {moved}".strip()
+    if packet.rule_id == "unowned_principal" and packet.id in later and not (closes or opens or deltas):
+        summary = (
+            "The map proposes nobody, because no person on it owns or sponsors anything yet. "
+            "Choose the person and assign them in Entra. Authorizing this task does not assign anyone."
+        )
     if wider:
         summary = f"{summary} {wider}"
     return SideEffects(closes, opens, deltas, summary, wider)

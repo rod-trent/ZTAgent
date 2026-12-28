@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 
 from ztagent.demo import contoso
 from ztagent.identities import add_agent_identities, charter_violations
@@ -140,7 +141,6 @@ def _read_graph() -> TrustGraph:
                 id=str(user["id"]),
                 name=str(user.get("displayName") or user["id"]),
                 kind=kind,
-                created_days_ago=0,
                 locks=("restricted",) if user.get("isManagementRestricted") else (),
             )
         )
@@ -148,7 +148,7 @@ def _read_graph() -> TrustGraph:
     app_ids: dict[str, str] = {}
     for item in _graph_list(
         token,
-        "/servicePrincipals?$select=id,appId,displayName,servicePrincipalType,alternativeNames,appRoles",
+        "/servicePrincipals?$select=id,appId,displayName,servicePrincipalType,alternativeNames,appRoles,appOwnerOrganizationId",
     ):
         kind = (
             PrincipalKind.WORKLOAD
@@ -182,6 +182,7 @@ def _read_graph() -> TrustGraph:
                 identity_resource_id=identity_resource_id,
                 rbac_read=kind != PrincipalKind.WORKLOAD,
                 app_roles=_other_api_roles(item),
+                microsoft=str(item.get("appOwnerOrganizationId") or "").lower() in _MICROSOFT_TENANTS,
             )
         )
         if kind == PrincipalKind.SERVICE_PRINCIPAL and item.get("appId"):
@@ -195,11 +196,66 @@ def _read_graph() -> TrustGraph:
             graph.principals[principal_id] = replace(
                 graph.principals[principal_id], owner_id=owner_ids[0], owner_ids=owner_ids
             )
+    _read_ages(graph, token)
     _read_registrations(graph, token, app_ids)
     _read_app_roles(graph, token)
     return graph
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def days_since(value: object) -> int | None:
+    """Whole days since a Graph or Azure timestamp, or None when it is missing or not a real date."""
+
+    try:
+        found = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    if found.year < 2000:
+        return None
+    if found.tzinfo is None:
+        found = found.replace(tzinfo=timezone.utc)
+    return max((_now() - found).days, 0)
+
+
+def _read_ages(graph: TrustGraph, token: str) -> None:
+    """Read when each application was added to the tenant.
+
+    Graph returns this date for a service principal and does not document it, so
+    it is read on its own. A refusal leaves the age unknown and the rest of the map intact.
+    """
+
+    try:
+        rows = _graph_list(token, "/servicePrincipals?$select=id,createdDateTime")
+    except ConnectorError:
+        rows = []
+    for row in rows:
+        principal = graph.principals.get(str(row.get("id") or ""))
+        if principal is not None:
+            graph.principals[principal.id] = replace(principal, created_days_ago=days_since(row.get("createdDateTime")))
+
+
+def _secret_age(row: dict) -> int | None:
+    """The age of the oldest client secret on an app registration that has not expired."""
+
+    ages = []
+    for item in row.get("passwordCredentials") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            ends = datetime.fromisoformat(str(item.get("endDateTime") or ""))
+        except ValueError:
+            ends = None
+        if ends is not None and (ends if ends.tzinfo else ends.replace(tzinfo=timezone.utc)) <= _now():
+            continue
+        ages.append(days_since(item.get("startDateTime")))
+    return max((age for age in ages if age is not None), default=None)
+
+
+# The tenants that Microsoft registers its own applications in, from its list of first-party applications.
+_MICROSOFT_TENANTS = frozenset({"f8cdef31-a31e-4b4a-93e4-5f571e91255a", "72f988bf-86f1-41af-91ab-2d7cd011db47"})
 REGISTRATIONS_UNREAD = "App registrations and their owners"
 AGENTS_UNREAD = "Agent identity blueprints"
 REGISTRATION_OWNERS_UNREAD = "the owners of its app registration"
@@ -246,7 +302,11 @@ def _read_registrations(graph: TrustGraph, token: str, app_ids: dict[str, str]) 
     except ConnectorError:
         graph.unread = (*graph.unread, AGENTS_UNREAD)
     try:
-        rows = _graph_list(token, "/applications?$select=id,appId,displayName,servicePrincipalLockConfiguration")
+        rows = _graph_list(
+            token,
+            "/applications?$select=id,appId,displayName,createdDateTime,passwordCredentials,"
+            "servicePrincipalLockConfiguration",
+        )
     except ConnectorError:
         graph.unread = (*graph.unread, REGISTRATIONS_UNREAD)
         rows = None
@@ -267,8 +327,13 @@ def _read_registrations(graph: TrustGraph, token: str, app_ids: dict[str, str]) 
                 locks.append("credentials")
         elif rows is not None:
             locks.append("elsewhere")
+        principal = graph.principals[principal_id]
+        created = principal.created_days_ago
         graph.principals[principal_id] = replace(
-            graph.principals[principal_id],
+            principal,
+            # Without its own date, an application is about as old as its registration here.
+            created_days_ago=days_since((row or {}).get("createdDateTime")) if created is None and not agent else created,
+            secret_age_days=_secret_age(row or {}),
             registration_id=registration_id,
             registration_owner_ids=found or (),
             access_unread=(REGISTRATION_OWNERS_UNREAD,) if found is None else (),
@@ -314,6 +379,7 @@ def _read_app_roles(graph: TrustGraph, token: str) -> None:
                     permission,
                     Mechanism.OAUTH_CONSENT,
                     standing=True,
+                    created_days_ago=days_since(assignment.get("createdDateTime")),
                 )
             )
 

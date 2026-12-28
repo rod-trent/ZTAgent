@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import replace
 
-from ztagent.connectors import ConnectorError
+from ztagent.connectors import ConnectorError, days_since
 from ztagent.models import (
     DenyRule,
     Grant,
@@ -378,6 +378,7 @@ def assignment_grant(
         role=role,
         condition=str(properties.get("condition") or ""),
         role_definition_id=str(properties.get("roleDefinitionId") or ""),
+        created_days_ago=days_since(properties.get("createdOn")),
     )
 
 

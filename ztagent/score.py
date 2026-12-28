@@ -151,7 +151,7 @@ def score_path(
     last_used = grant.last_used_days if grant is not None else principal.last_used_days
     sensitive = resource is not None and resource.sensitivity in {Sensitivity.HIGH, Sensitivity.CRITICAL}
     capable = grant is not None and (is_broad(grant.permission) or is_privileged(grant.permission))
-    if created <= DRIFT_DAYS and (sensitive or capable):
+    if created is not None and created <= DRIFT_DAYS and (sensitive or capable):
         add("drift", DRIFT_POINTS)
 
     if last_used is not None and last_used <= LIVE_USE_DAYS:

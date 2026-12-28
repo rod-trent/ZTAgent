@@ -1,7 +1,8 @@
 """Charter thresholds for the read-only assessor.
 
 Auto is for expired exceptions and cold paths. A path is cold when it is at
-least COLD_DAYS old and has not been used in COLD_DAYS. A grant created this
+least COLD_DAYS old and its last recorded use is COLD_DAYS ago or more. When the
+map did not read the age or the last use, the path is not cold. A grant created this
 week is drift, even when nobody has used it yet, and it stays on approve.
 """
 
@@ -246,12 +247,15 @@ def is_privileged(permission: str) -> bool:
 
 def is_cold(
     last_used_days: int | None,
-    created_days_ago: int,
+    created_days_ago: int | None,
     *,
     cold_days: int = COLD_DAYS,
 ) -> bool:
-    """True when the path is old enough to treat non-use as abandonment."""
+    """True when the path is old, and a recorded last use shows that nobody uses it.
 
-    if created_days_ago < cold_days:
+    No record of use can mean that the map never read it, so it does not count as disuse.
+    """
+
+    if created_days_ago is None or last_used_days is None:
         return False
-    return last_used_days is None or last_used_days >= cold_days
+    return created_days_ago >= cold_days and last_used_days >= cold_days

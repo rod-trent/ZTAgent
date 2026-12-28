@@ -89,7 +89,8 @@ class Principal:
     uses_human_delegation: bool = False
     secret_age_days: int | None = None
     last_used_days: int | None = None
-    created_days_ago: int = 0
+    # None when the map did not read it. An unread date is not today.
+    created_days_ago: int | None = None
     host_resource_id: str | None = None
     identity_scope: str | None = None
     rbac_read: bool = True
@@ -114,6 +115,8 @@ class Principal:
     registration_owner_ids: tuple[str, ...] = ()
     # For an API: the application permissions it exposes. Microsoft Graph's are not kept.
     app_roles: tuple[str, ...] = ()
+    # Microsoft publishes the application and answers for it, so it needs no owner in this tenant.
+    microsoft: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,7 +184,8 @@ class Grant:
     permission: str
     mechanism: Mechanism
     standing: bool = True
-    created_days_ago: int = 0
+    # None when the map did not read them. An unread date is not today, and unread use is not disuse.
+    created_days_ago: int | None = None
     last_used_days: int | None = None
     exception: AccessException | None = None
     # Resources where Azure listed this assignment with atScope(), even when

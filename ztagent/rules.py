@@ -179,8 +179,11 @@ def accountable(principal: Principal) -> bool:
 
     An AI agent is accountable when it has a sponsor or an owner. A sponsor
     cannot add credentials. Other non-humans are accountable through an owner.
+    Microsoft answers for the applications it publishes, such as Microsoft Graph.
     """
 
+    if principal.microsoft:
+        return True
     if principal.kind == PrincipalKind.AI_AGENT:
         return principal.sponsor_id is not None or bool(graph_owners(principal))
     return bool(graph_owners(principal))
@@ -218,7 +221,7 @@ def graph_hosts(principal: Principal) -> tuple[str, ...]:
 
 
 def proposed_person(graph: TrustGraph) -> Principal | None:
-    """The human the estate already relies on for ownership or sponsorship."""
+    """The human the estate already relies on for ownership or sponsorship, or None when it relies on nobody."""
 
     return remembered(graph, "proposed person", lambda: _find_proposed_person(graph))
 
@@ -228,8 +231,8 @@ def _find_proposed_person(graph: TrustGraph) -> Principal | None:
     for item in graph.principals.values():
         for person_id in {*graph_owners(item), item.sponsor_id} - {None}:
             named[person_id] = named.get(person_id, 0) + 1
-    humans = [item for item in graph.principals.values() if item.kind == PrincipalKind.HUMAN]
-    return max(humans, key=lambda person: (named.get(person.id, 0), person.id), default=None)
+    humans = [item for item in graph.principals.values() if item.kind == PrincipalKind.HUMAN and item.id in named]
+    return max(humans, key=lambda person: (named[person.id], person.id), default=None)
 
 
 def credential_grant(
@@ -743,7 +746,7 @@ def _hit(
 
 def _use_phrase(days: int | None) -> str:
     if days is None:
-        return "no recorded use"
+        return "and the map has no record of its last use"
     if days == 0:
         return "used today"
     if days == 1:
@@ -818,7 +821,7 @@ def _fresh_broad_agent_tool(
         return None
     if not is_broad(grant.permission):
         return None
-    if grant.created_days_ago > DRIFT_DAYS:
+    if grant.created_days_ago is None or grant.created_days_ago > DRIFT_DAYS:
         return None
     return _hit(
         rule_id="fresh_broad_agent_tool",
@@ -1885,6 +1888,9 @@ def _stale_secret(graph: TrustGraph, principal: Principal) -> RuleHit | None:
         disposition = Disposition.APPROVE
         action = (
             f"Rotate the credential on {principal.name}. It is {age} days old and still in use."
+            if principal.last_used_days is not None
+            else f"Rotate the credential on {principal.name}. It is {age} days old. The map did not read when it "
+            "was last used, so check that before you remove the old one."
         )
         evidence = {}
         rollback = (
@@ -1923,7 +1929,8 @@ def _unowned_principal(graph: TrustGraph, principal: Principal) -> RuleHit | Non
     ai_agent = principal.kind == PrincipalKind.AI_AGENT
     role = "sponsor" if ai_agent else "owner"
     who = person.name if person is not None else "an accountable person"
-    if created < OWNER_GRACE_DAYS:
+    age = "The map did not read how old it is" if created is None else f"It is {created} days old"
+    if created is not None and created < OWNER_GRACE_DAYS:
         disposition = Disposition.WATCH
         reach = "It can reach sensitive data." if sensitive else "It has no sensitive grant yet."
         action = (
@@ -1934,15 +1941,15 @@ def _unowned_principal(graph: TrustGraph, principal: Principal) -> RuleHit | Non
     elif sensitive:
         disposition = Disposition.APPROVE
         action = (
-            f"Assign {who} as {role} of {principal.name} or disable it. It is "
-            f"{created} days old and can reach sensitive data."
+            f"Assign {who} as {role} of {principal.name} or disable it. "
+            f"{age}{', and it' if created is None else ' and'} can reach sensitive data."
         )
         evidence = {}
     else:
         disposition = Disposition.WATCH
         action = (
-            f"Assign {who} as {role} of {principal.name} or remove it if it is abandoned. It is "
-            f"{created} days old and has no sensitive grant."
+            f"Assign {who} as {role} of {principal.name} or remove it if it is abandoned. "
+            f"{age}{', and it' if created is None else ' and'} has no sensitive grant."
         )
         evidence = {"watch_because": "no_sensitive_path"}
     if person is not None:
@@ -2768,6 +2775,14 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
         f"so the map cannot tell what those permissions allow."
         for item in sorted(unnamed)
     )
+    undated = [
+        app
+        for app in graph.principals.values()
+        if app.kind in NHI_KINDS and app.created_days_ago is None and not app.microsoft and held_grants(graph, app)
+    ]
+    if undated:
+        names = _more([app.name for app in undated[:3]], len(undated))
+        notes.append(f"The creation dates of {names} were not read.")
     notes.extend(f"{item} were not read." for item in graph.unread)
     behind = [item for group_id in policy_groups(graph.access_policies or ()) for item in unread_ways(graph, group_id)]
     if behind:

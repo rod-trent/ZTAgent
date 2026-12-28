@@ -87,6 +87,11 @@ def _graph_write(rule_id: str, packet: dict | None, principal_id: str) -> str:
     if not all(os.environ.get(name) for name in ("ZT_GRAPH_TENANT", "ZT_GRAPH_CLIENT_ID", "ZT_GRAPH_CLIENT_SECRET")):
         return "Graph credentials are not configured, so the live tenant was not contacted."
     grant_id = "" if packet is None else str(packet.get("grant_id") or "")
+    if rule_id == "broad_data_consent" and str((packet or {}).get("recommendation") or "") != "auto":
+        return (
+            "The task narrows this permission, and Graph can only remove it. Grant the narrower permission in Entra, "
+            "then remove this one. The live permission was not changed."
+        )
     if rule_id in {"broad_data_consent", "expired_exception", "agent_as_human"} and grant_id:
         _graph_delete(f"/servicePrincipals/{principal_id}/appRoleAssignments/{grant_id}")
         return f"Removed app role assignment {grant_id}."
@@ -115,6 +120,7 @@ def _graph_write(rule_id: str, packet: dict | None, principal_id: str) -> str:
                 {"@odata.id": f"https://graph.microsoft.com/v1.0/directoryObjects/{person_id}"},
             )
             return f"Assigned owner {person_id} to {owned_id}."
+        return "The task names no person, so no owner was assigned in the live tenant."
     evidence = {} if packet is None else packet.get("evidence") or {}
     if evidence.get("fix_grant_ids") or evidence.get("fix_member_id"):
         # The packet's grant is the group's own assignment, which every member uses. The fix is on the group.
