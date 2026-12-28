@@ -416,7 +416,9 @@ class CharterTests(unittest.TestCase):
         self.assertNotIn("managed_identity_use:p-ada:p-etl", {item.id for item in guarded.packets})
         clear = {path.grant_id: path for path in guarded.clear_paths}
         self.assertFalse(clear["g-ada-etl-host"].standing)
-        self.assertEqual(clear["g-ada-etl-host"].activation, "activation requires MFA and a justification")
+        self.assertEqual(clear["g-ada-etl-host"].activation,
+            "activation requires MFA and a justification; PIM can accept a sign-in from earlier in the session",
+        )
 
         loose = eligible(activation_controls=("justification",), activation_read=True, activation_max="8 hours")
         packet = next(item for item in loose.packets if item.id == "managed_identity_use:p-ada:p-etl")
@@ -483,7 +485,7 @@ class CharterTests(unittest.TestCase):
         ]
         rules, policy_id = policy_rules(assignments, "/providers/Microsoft.Authorization/roleDefinitions/aaa")
         self.assertTrue(policy_id.endswith("/p1"))
-        self.assertEqual(activation_policy(rules), (("mfa", "justification"), "8 hours"))
+        self.assertEqual(activation_policy(rules), (("mfa", "justification"), "8 hours", ""))
         self.assertEqual(policy_rules(assignments, "/providers/x/roleDefinitions/bbb"), (None, ""))
         self.assertEqual(
             activation_policy(
@@ -492,7 +494,7 @@ class CharterTests(unittest.TestCase):
                     {"id": "AuthenticationContext_EndUser_Assignment", "isEnabled": True, "claimValue": "c1"},
                 ]
             ),
-            (("approval", "authentication_context"), ""),
+            (("approval", "authentication_context"), "", "c1"),
         )
 
     def test_pim_settings_that_fail_to_read_leave_the_role_unread(self) -> None:

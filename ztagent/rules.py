@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from ztagent.conditional import ContextCheck, context_check
 from ztagent.models import (
     Disposition,
     Grant,
@@ -92,7 +93,7 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         standing = _standing_privileged_role(principal, grant, resource)
         if standing is not None:
             hits.append(standing)
-        unguarded = _unguarded_activation(principal, grant, resource)
+        unguarded = _unguarded_activation(graph, principal, grant, resource)
         if unguarded is not None:
             hits.append(unguarded)
         expired = _expired_exception(principal, grant, resource)
@@ -440,33 +441,38 @@ def _standing_privileged_role(
 
 
 def _unguarded_activation(
-    principal: Principal, grant: Grant, resource: Resource
+    graph: TrustGraph, principal: Principal, grant: Grant, resource: Resource
 ) -> RuleHit | None:
     if resource.kind != ResourceKind.DIRECTORY_ROLE:
         return None
     if not is_privileged(grant.permission):
         return None
-    if grant.standing or not live_grant(grant):
+    if grant.standing or not live_grant(graph, grant):
         return None
-    title = (
-        "Privileged role activation settings were not read"
-        if not grant.activation_read
-        else "Privileged role can be activated without approval or MFA"
-    )
+    state = activation_state(graph, grant)
+    title = {
+        "unread": "Privileged role activation settings were not read",
+        "context_unread": "Conditional Access behind a privileged role was not read",
+        "context_unevaluated": "Conditional Access behind a privileged role was not evaluated",
+    }.get(state, "Privileged role can be activated without approval or MFA")
+    fix, also = _activation_fix(graph, grant, "", principal)
+    evidence = {"pim": grant.pim, "activation": state}
+    if grant.activation_context:
+        evidence["authentication_context"] = grant.activation_context
     held = "is eligible in PIM for" if grant.pim == "eligible" else "has activated"
     return _hit(
         rule_id="unguarded_activation",
         scope="grant",
         disposition=Disposition.APPROVE,
         title=title,
-        summary=f"{principal.name} {held} {grant.permission}. {activation_sentence(grant)}".strip(),
-        action=f"Require approval or MFA to activate {grant.permission} in PIM.",
+        summary=f"{principal.name} {held} {grant.permission}. {activation_sentence(graph, grant)}".strip(),
+        action=f"{fix}.{also}",
         impact=_grant_impact(principal, grant, resource),
         rollback=f"Restore the earlier PIM activation settings for {grant.permission}.",
         principal=principal,
         grant=grant,
         resource=resource,
-        evidence={"pim": grant.pim, "activation": "unread" if not grant.activation_read else "unguarded"},
+        evidence=evidence,
     )
 
 
@@ -738,10 +744,10 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
     seen: set[str] = set()
     for host in hosts:
         for grant in graph.grants.values():
-            if not live_grant(grant) or not graph.reaches(grant, host.id):
+            if not graph.reaches(grant, host.id):
                 continue
             for person, group in _people_holding(graph, grant):
-                if person.id in seen:
+                if person.id in seen or not live_grant(graph, grant, person.id):
                     continue
                 how = access_for(graph, grant, host.id, person.id)
                 if not how:
@@ -805,7 +811,9 @@ def _use_hit(
         evidence["condition"] = "unevaluated"
     if grant.pim:
         evidence["pim"] = grant.pim
-        evidence["activation"] = "unread" if not grant.activation_read else "unguarded"
+        evidence["activation"] = activation_state(graph, grant, person.id)
+        if grant.activation_context:
+            evidence["authentication_context"] = grant.activation_context
     if not capable:
         evidence["watch_because"] = "narrow_managed_identity_access"
     where = host.name if assigned.id == host.id else f"{assigned.name}, which reaches {host.name}"
@@ -818,7 +826,7 @@ def _use_hit(
         holds = f"{person.name} has {grant.permission} on {where}{through}, activated in PIM{until}. "
     else:
         holds = f"{person.name} has standing {grant.permission} on {where}{through}. "
-    pim = activation_sentence(grant) if grant.pim else ""
+    pim = activation_sentence(graph, grant, person.id) if grant.pim else ""
     if how == "login":
         lets = (
             f"That role can sign in to {host.name}, and code there can request a token "
@@ -833,14 +841,9 @@ def _use_hit(
         lets = f"That lets {person.name} use {identity.name}, a managed identity. "
     condition = "The assignment has a condition. The map did not evaluate it. " if grant.condition else ""
     if grant.pim:
-        action = (
-            f"Require approval or MFA to activate {grant.permission} on {assigned.name} in PIM, "
-            + (
-                f"or remove {person.name}'s eligibility."
-                if group is None
-                else f"or remove {person.name} from {group.name}."
-            )
-        )
+        fix, also = _activation_fix(graph, grant, f" on {assigned.name}", person)
+        leave = f"{person.name}'s eligibility" if group is None else f"{person.name} from {group.name}"
+        action = f"{fix}, or remove {leave}.{also}"
         rollback = f"Restore the earlier PIM activation settings for {grant.permission} on {assigned.name}."
     else:
         action = (
@@ -932,7 +935,9 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
         pim_grants = [grant for grant in (assign_grant, run_grant) if grant.pim]
         if pim_grants:
             evidence["pim"] = pim_grants[0].pim
-            evidence["activation"] = "unread" if not pim_grants[0].activation_read else "unguarded"
+            evidence["activation"] = activation_state(graph, pim_grants[0], person.id)
+            if pim_grants[0].activation_context:
+                evidence["authentication_context"] = pim_grants[0].activation_context
         hits.append(
             _hit(
                 rule_id="managed_identity_attach",
@@ -942,13 +947,16 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
                 summary=(
                     f"{person.name} can assign {identity.name} and has {_held(run_grant)} "
                     f"on {run_host.name}. "
-                    + (activation_sentence(pim_grants[0]) if pim_grants else "")
+                    + (activation_sentence(graph, pim_grants[0], person.id) if pim_grants else "")
                     + f"A user-assigned identity can be attached to another resource. "
                     f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
                 ),
                 action=(
                     f"Remove {person.name}'s standing ability to assign {identity.name}, "
                     f"or remove standing {run_grant.permission} on {run_host.name}."
+                    if not pim_grants
+                    else f"Require approval in PIM to activate the roles that let {person.name} assign "
+                    f"{identity.name} and run {run_host.name}, or remove one of them."
                 ),
                 impact=(
                     f"{person.name} -> attach {identity.name} on {run_host.name} -> {data_resource.name} "
@@ -975,7 +983,7 @@ def _held(grant: Grant) -> str:
 
 def _assign_grant(graph: TrustGraph, person_id: str, identity_resource: str | None) -> Grant | None:
     for grant in graph.grants.values():
-        if grant.principal_id != person_id or not live_grant(grant):
+        if grant.principal_id != person_id or not live_grant(graph, grant):
             continue
         if not can_assign_identity(grant):
             continue
@@ -992,7 +1000,7 @@ def _run_grant_elsewhere(
     graph: TrustGraph, person_id: str, current_hosts: set[str]
 ) -> tuple[Grant | None, Resource | None]:
     for grant in graph.grants.values():
-        if grant.principal_id != person_id or not live_grant(grant):
+        if grant.principal_id != person_id or not live_grant(graph, grant):
             continue
         if access_for(graph, grant, grant.resource_id, person_id) not in {"run", "login"}:
             continue
@@ -1136,7 +1144,6 @@ def can_assign_identity(grant: Grant) -> bool:
     return grant.role.allows(ASSIGN_IDENTITY)
 
 
-ACTIVATION_GUARDS = frozenset({"approval", "mfa", "authentication_context"})
 CONTROL_WORDS = {
     "approval": "approval",
     "mfa": "MFA",
@@ -1144,20 +1151,47 @@ CONTROL_WORDS = {
     "justification": "a justification",
     "ticket": "a ticket number",
 }
+EARLIER_SIGN_IN = "PIM can accept a sign-in from earlier in the session"
 
 
-def activation_guarded(grant: Grant) -> bool:
-    """True when PIM settings were read and activation needs approval, MFA, or an authentication context."""
+def _context(graph: TrustGraph, grant: Grant, principal_id: str = "") -> ContextCheck | None:
+    """What the grant's authentication context asks of the principal, or None without a context."""
 
-    return grant.activation_read and bool(ACTIVATION_GUARDS & set(grant.activation_controls))
+    if "authentication_context" not in grant.activation_controls:
+        return None
+    return context_check(graph, grant.activation_context, principal_id or grant.principal_id)
 
 
-def live_grant(grant: Grant) -> bool:
-    """Standing, or held in PIM where a person can activate it without approval or MFA."""
+def activation_guarded(graph: TrustGraph, grant: Grant, principal_id: str = "") -> bool:
+    """True when the map can show that activation asks this principal for approval, MFA, or an equal control.
+
+    An authentication context is only a label. It counts when Conditional
+    Access enforces it for the principal, or when PIM falls back to MFA.
+    """
+
+    if not grant.activation_read:
+        return False
+    if {"approval", "mfa"} & set(grant.activation_controls):
+        return True
+    check = _context(graph, grant, principal_id)
+    return check is not None and check.guards
+
+
+def live_grant(graph: TrustGraph, grant: Grant, principal_id: str = "") -> bool:
+    """Standing, or held in PIM where the principal can activate it without a control the map can show."""
 
     if grant.standing:
         return True
-    return grant.pim in {"eligible", "activated"} and not activation_guarded(grant)
+    return grant.pim in {"eligible", "activated"} and not activation_guarded(graph, grant, principal_id)
+
+
+def activation_state(graph: TrustGraph, grant: Grant, principal_id: str = "") -> str:
+    """Why a PIM grant counts as live, as evidence."""
+
+    if not grant.activation_read:
+        return "unread"
+    check = _context(graph, grant, principal_id)
+    return "unguarded" if check is None else f"context_{check.status}"
 
 
 def _join(words: list[str]) -> str:
@@ -1166,18 +1200,47 @@ def _join(words: list[str]) -> str:
     return ", ".join(words[:-1]) + " and " + words[-1]
 
 
-def activation_phrase(grant: Grant) -> str:
+def _control_words(grant: Grant, *names: str) -> list[str]:
+    words = []
+    for name in names or tuple(CONTROL_WORDS):
+        if name not in grant.activation_controls:
+            continue
+        if name == "authentication_context" and grant.activation_context:
+            words.append(f"authentication context {grant.activation_context}")
+        else:
+            words.append(CONTROL_WORDS[name])
+    return words
+
+
+def _context_detail(grant: Grant, check: ContextCheck) -> str:
+    label = grant.activation_context or "that context"
+    if check.status == "unread":
+        return f"the Conditional Access policies behind {label} were not read"
+    if check.status == "fallback":
+        return f"no Conditional Access policy targets {label}, so PIM falls back to MFA"
+    return check.detail
+
+
+def activation_phrase(graph: TrustGraph, grant: Grant) -> str:
     """How PIM activation is controlled for the grant, as a phrase."""
 
     if not grant.activation_read:
         return "PIM activation settings for this role were not read"
-    words = [CONTROL_WORDS[item] for item in CONTROL_WORDS if item in grant.activation_controls]
+    words = _control_words(grant)
     if not words:
         return "activation requires nothing"
-    return "activation requires " + _join(words)
+    parts = ["activation requires " + _join(words)]
+    check = _context(graph, grant)
+    if check is not None:
+        parts.append(_context_detail(grant, check))
+    if "approval" not in grant.activation_controls and (
+        "mfa" in grant.activation_controls or (check is not None and check.earlier_sign_in)
+    ):
+        parts.append(EARLIER_SIGN_IN)
+    return "; ".join(parts)
 
 
-def activation_sentence(grant: Grant) -> str:
+def activation_sentence(graph: TrustGraph, grant: Grant, principal_id: str = "") -> str:
     """Why a PIM grant counts as live, as a sentence."""
 
     if not grant.activation_read:
@@ -1185,14 +1248,36 @@ def activation_sentence(grant: Grant) -> str:
             "PIM activation settings for this role were not read, so the map cannot show "
             "that activation needs approval or MFA. "
         )
-    others = [CONTROL_WORDS[item] for item in ("justification", "ticket") if item in grant.activation_controls]
-    text = "Activation needs no approval or MFA"
+    others = _control_words(grant, "authentication_context", "justification", "ticket")
+    check = _context(graph, grant, principal_id)
+    text = "Activation needs no approval or MFA" if check is None else "PIM itself asks for no approval or MFA"
     if others:
         text += f", only {_join(others)}"
     text += "."
+    if check is not None:
+        label = grant.activation_context or "that context"
+        detail = _context_detail(grant, check)
+        text += f" {detail[:1].upper()}{detail[1:]}"
+        if check.status == "not_enforced":
+            text += f". PIM falls back to MFA only when no policy targets {label}."
+        else:
+            text += f", so the map cannot show what {label} asks for."
     if grant.activation_max:
         text += f" An activation lasts up to {grant.activation_max}."
     return text + " "
+
+
+def _activation_fix(graph: TrustGraph, grant: Grant, where: str, principal: Principal) -> tuple[str, str]:
+    """The PIM setting to change, and the Conditional Access change that would also close the path."""
+
+    if _context(graph, grant, principal.id) is None:
+        return f"Require approval or MFA to activate {grant.permission}{where} in PIM", ""
+    label = grant.activation_context or "its authentication context"
+    return (
+        f"Require approval to activate {grant.permission}{where} in PIM",
+        f" An enabled Conditional Access policy that targets {label}, applies to {principal.name}, "
+        f"and asks for MFA also closes it.",
+    )
 
 
 def map_read_gaps(graph: TrustGraph) -> list[str]:
@@ -1216,7 +1301,7 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
             holder = graph.principals.get(grant.principal_id)
             if holder is None or holder.kind != PrincipalKind.GROUP or holder.members_read:
                 continue
-            if not live_grant(grant):
+            if not live_grant(graph, grant):
                 continue
             if any(
                 graph.reaches(grant, host.id) and access_for(graph, grant, host.id, holder.id) for host in hosts
@@ -1225,7 +1310,7 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
                     f"{principal.name}: {grant.permission} is assigned to a group. Membership was not checked."
                 )
         for grant in graph.grants.values():
-            if not live_grant(grant):
+            if not live_grant(graph, grant):
                 continue
             assigned = graph.resources.get(grant.resource_id)
             if assigned is None:
@@ -1247,6 +1332,11 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
         for host in hosts:
             for item in host.unread:
                 notes.append(f"{principal.name}: {item} on {host.name} were not read.")
+    notes.extend(f"{item} were not read." for item in graph.unread)
+    if graph.access_policies is None:
+        labels = sorted({grant.activation_context for grant in graph.grants.values() if grant.activation_context})
+        if labels:
+            notes.append(f"The Conditional Access policies behind {_join(labels)} were not read.")
     return notes
 
 
@@ -1264,6 +1354,9 @@ def scope_kind(resource_id: str) -> str:
 def scope_label(resource: Resource) -> str:
     kind = scope_kind(resource.id)
     return f"{kind} {resource.name}" if kind else resource.name
+
+
+PIM_ELIGIBLE_UNREAD = "PIM eligible assignments"
 
 
 def _managed_identity_unread(graph: TrustGraph, identity: Principal) -> RuleHit | None:
@@ -1318,6 +1411,28 @@ def _managed_identity_unread(graph: TrustGraph, identity: Principal) -> RuleHit 
             resource=data_resource,
             evidence=evidence,
         )
+    missing = next((item for item in hosts if PIM_ELIGIBLE_UNREAD in item.unread), None)
+    if identity.rbac_read and missing is not None:
+        evidence["host_resource_id"] = missing.id
+        evidence["watch_because" if not capable else "unread"] = "pim_eligible_unread"
+        return _hit(
+            rule_id="managed_identity_rbac_unread",
+            scope="principal",
+            disposition=disposition,
+            title="PIM eligibility for a managed identity's resource was not read",
+            summary=(
+                f"{identity.name} runs on {missing.name} and holds {data_grant.permission} on "
+                f"{data_resource.name}. The map did not read who is eligible in PIM for a role on "
+                f"{missing.name}, so it cannot show everyone who can write it."
+            ),
+            action=f"Read the PIM eligible assignments on {missing.name} before treating {identity.name} as clear.",
+            impact=f"{missing.name} -> {identity.name} -> {data_resource.name} ({data_resource.sensitivity.value})",
+            rollback="The finding stays until a later map reads the PIM eligible assignments.",
+            principal=identity,
+            grant=data_grant,
+            resource=data_resource,
+            evidence=evidence,
+        )
     if identity.rbac_read:
         return None
     evidence["host_resource_id"] = host.id
@@ -1364,7 +1479,7 @@ def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> li
         holder = graph.principals.get(grant.principal_id)
         if holder is None or holder.kind != PrincipalKind.GROUP or holder.members_read:
             continue
-        if not live_grant(grant):
+        if not live_grant(graph, grant):
             continue
         host = next(
             (
@@ -1421,6 +1536,15 @@ def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> li
     return hits
 
 
+def host_read_failed(graph: TrustGraph, grant: Grant) -> bool:
+    """True when a managed identity holds the grant and a read on a resource that runs it failed."""
+
+    holder = graph.principals.get(grant.principal_id)
+    if holder is None or holder.kind != PrincipalKind.WORKLOAD:
+        return False
+    return any(graph.resources[host].unread for host in graph_hosts(holder) if host in graph.resources)
+
+
 def unread_host_hides_run_grant(graph: TrustGraph, grant: Grant) -> bool:
     """True when a standing Azure run grant must stay off the clear list.
 
@@ -1428,7 +1552,7 @@ def unread_host_hides_run_grant(graph: TrustGraph, grant: Grant) -> bool:
     Contributor grant can still be the path even though the link is missing.
     """
 
-    if not live_grant(grant) or not azure_access(grant, grant.resource_id):
+    if not live_grant(graph, grant) or not azure_access(grant, grant.resource_id):
         return False
     person = graph.principals.get(grant.principal_id)
     if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:

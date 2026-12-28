@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any
 
 from ztagent.models import (
     AccessException,
+    AccessPolicy,
     DenyRule,
     Grant,
     Mechanism,
@@ -25,11 +27,31 @@ def graph_to_dict(graph: TrustGraph) -> dict[str, Any]:
         "principals": [_principal(item) for item in graph.principals.values()],
         "resources": [_resource(item) for item in graph.resources.values()],
         "grants": [_grant(item) for item in graph.grants.values()],
+        "unread": list(graph.unread),
+        "access_policies": None
+        if graph.access_policies is None
+        else [
+            {key: list(value) if isinstance(value, tuple) else value for key, value in asdict(policy).items()}
+            for policy in graph.access_policies
+        ],
+        "memberships": {person: list(groups) for person, groups in graph.memberships.items()},
     }
 
 
 def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
     graph = TrustGraph(str(raw.get("name", "estate")))
+    graph.unread = tuple(str(value) for value in raw.get("unread") or ())
+    policies = raw.get("access_policies")
+    if isinstance(policies, list):
+        graph.access_policies = tuple(
+            AccessPolicy(**{key: tuple(value) if isinstance(value, list) else value for key, value in item.items()})
+            for item in policies
+            if isinstance(item, dict)
+        )
+    graph.memberships = {
+        str(person): tuple(str(group) for group in groups)
+        for person, groups in (raw.get("memberships") or {}).items()
+    }
     for item in raw.get("principals", []):
         graph.add_principal(
             Principal(
@@ -107,6 +129,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 activation_controls=tuple(str(value) for value in item.get("activation_controls") or ()),
                 activation_read=bool(item.get("activation_read", False)),
                 activation_max=str(item.get("activation_max") or ""),
+                activation_context=str(item.get("activation_context") or ""),
             )
         )
     return graph
@@ -206,6 +229,7 @@ def _grant(item: Grant) -> dict[str, Any]:
         "activation_controls": list(item.activation_controls),
         "activation_read": item.activation_read,
         "activation_max": item.activation_max,
+        "activation_context": item.activation_context,
     }
     if item.role is not None:
         payload["role"] = _role_to_dict(item.role)

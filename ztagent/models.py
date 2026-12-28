@@ -180,6 +180,33 @@ class Grant:
     activation_controls: tuple[str, ...] = ()
     activation_read: bool = False
     activation_max: str = ""
+    # The authentication context label, such as c1. Conditional Access decides what it asks for.
+    activation_context: str = ""
+
+
+@dataclass(frozen=True)
+class AccessPolicy:
+    """A Conditional Access policy that targets an authentication context."""
+
+    id: str
+    name: str
+    state: str
+    contexts: tuple[str, ...]
+    include_users: tuple[str, ...] = ()
+    exclude_users: tuple[str, ...] = ()
+    include_groups: tuple[str, ...] = ()
+    exclude_groups: tuple[str, ...] = ()
+    include_roles: tuple[str, ...] = ()
+    exclude_roles: tuple[str, ...] = ()
+    include_guests: tuple[str, ...] = ()
+    exclude_guests: tuple[str, ...] = ()
+    asks: str = ""
+    # strong: MFA, a strength that satisfies MFA, a managed device, or a block.
+    # weak: none of those is required. unknown: the map cannot tell.
+    strength: str = "weak"
+    every_time: bool = False
+    # Conditions that narrow the policy and that the map does not evaluate.
+    unevaluated: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -285,6 +312,12 @@ class TrustGraph:
     principals: dict[str, Principal] = field(default_factory=dict)
     resources: dict[str, Resource] = field(default_factory=dict)
     grants: dict[str, Grant] = field(default_factory=dict)
+    # Tenant-wide reads that failed, such as "Entra role assignments".
+    unread: tuple[str, ...] = ()
+    # Policies that target an authentication context. None means they were not read.
+    access_policies: tuple[AccessPolicy, ...] | None = None
+    # The groups named by those policies that each person belongs to. A missing person was not read.
+    memberships: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def add_principal(self, principal: Principal) -> None:
         if principal.id in self.principals:

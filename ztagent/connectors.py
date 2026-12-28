@@ -1,7 +1,8 @@
 """Read-only connectors. The cartographer calls these only after a person authorizes the map.
 
 The default source is the Contoso fixture. When ZT_GRAPH_TENANT, ZT_GRAPH_CLIENT_ID,
-and ZT_GRAPH_CLIENT_SECRET are set, the cartographer identity reads Microsoft Graph.
+and ZT_GRAPH_CLIENT_SECRET are set, the cartographer identity reads Microsoft Graph,
+including Entra roles, PIM, and the Conditional Access policies behind a PIM role.
 When ZT_AZURE_CLIENT_ID and ZT_AZURE_CLIENT_SECRET are also set, the same map reads
 Azure hosts and RBAC, including assignments inherited from a management group, subscription,
 or resource group, deny assignments, PIM, and the members of groups that hold access.
@@ -81,9 +82,14 @@ def read_estate() -> MappedEstate:
         alerts: tuple[Alert, ...] = ()
         from ztagent.azure import azure_configured, read_azure
 
+        from ztagent.entra import read_conditional_access, read_directory_roles
+
+        token = _graph_token()
+        read_directory_roles(graph, token)
         if azure_configured():
             read_azure(graph)
-            read_group_members(graph, _graph_token())
+        read_group_members(graph, token)
+        read_conditional_access(graph, token)
     else:
         graph = contoso()
         source = "contoso-fixture"
@@ -223,7 +229,7 @@ def _read_app_roles(graph: TrustGraph, token: str) -> None:
 
 
 def read_group_members(graph: TrustGraph, token: str) -> None:
-    """Read every member of each group that holds Azure access, including nested groups."""
+    """Read every member of each group that holds Azure access or an Entra role, including nested groups."""
 
     for group in list(graph.principals.values()):
         if group.kind != PrincipalKind.GROUP or group.members_read:

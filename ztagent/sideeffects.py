@@ -28,6 +28,9 @@ def clone_graph(graph: TrustGraph) -> TrustGraph:
         copy.add_resource(resource)
     for grant in graph.grants.values():
         copy.add_grant(grant)
+    copy.unread = graph.unread
+    copy.access_policies = graph.access_policies
+    copy.memberships = dict(graph.memberships)
     return copy
 
 
@@ -82,7 +85,11 @@ def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) ->
         holder = graph.principals.get(grant.principal_id)
         holder_name = holder.name if holder is not None else grant.principal_id
         if grant.pim and after.grants.get(grant.id) is not None:
-            key = (grant.resource_id, grant.role_definition_id.rsplit("/", 1)[-1].lower() or grant.permission)
+            entra = grant.mechanism == Mechanism.DIRECTORY_ROLE
+            key = (
+                "" if entra else grant.resource_id,
+                grant.role_definition_id.rsplit("/", 1)[-1].lower() or grant.permission,
+            )
             if key in policies:
                 continue
             policies.add(key)
@@ -93,16 +100,16 @@ def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) ->
                     graph.principals[other.principal_id].name
                     for other in graph.grants.values()
                     if other.id != grant.id
-                    and other.pim
-                    and other.resource_id == grant.resource_id
-                    and _same_role(other, grant)
+                    and _same_setting(other, grant)
+                    and other.principal_id != grant.principal_id
                     and other.principal_id in graph.principals
                 }
             )
             if others:
+                where = "" if entra else f" on {scope_name}"
                 notes.append(
-                    f"PIM settings apply to the role at a scope, not to one person. Requiring approval "
-                    f"to activate {grant.permission} on {scope_name} also applies to {', '.join(others)}."
+                    f"PIM settings apply to the role{'' if entra else ' at a scope'}, not to one person. "
+                    f"Requiring approval to activate {grant.permission}{where} also applies to {', '.join(others)}."
                 )
             continue
         if holder is not None and holder.kind == PrincipalKind.GROUP and any(
@@ -220,11 +227,19 @@ def _same_role(first: Grant, second: Grant) -> bool:
     return first.permission == second.permission
 
 
+def _same_setting(first: Grant, second: Grant) -> bool:
+    """True when one PIM setting covers both. Entra sets it per role, and Azure per role and scope."""
+
+    if not first.pim or not second.pim or first.mechanism != second.mechanism or not _same_role(first, second):
+        return False
+    return first.mechanism == Mechanism.DIRECTORY_ROLE or first.resource_id == second.resource_id
+
+
 def _end_live(graph: TrustGraph, grant_id: str) -> None:
     """A standing grant stops being standing.
 
     A PIM grant gets approval required to activate. PIM settings belong to the
-    role at a scope, so every PIM grant of that role there changes with it.
+    role, at a scope in Azure, so every PIM grant they cover changes with it.
     """
 
     grant = graph.grants.get(grant_id)
@@ -234,7 +249,7 @@ def _end_live(graph: TrustGraph, grant_id: str) -> None:
         graph.grants[grant.id] = replace(grant, standing=False)
         return
     for other in list(graph.grants.values()):
-        if other.pim and other.resource_id == grant.resource_id and _same_role(other, grant):
+        if _same_setting(other, grant):
             controls = tuple(dict.fromkeys((*other.activation_controls, "approval")))
             graph.grants[other.id] = replace(other, activation_controls=controls, activation_read=True)
 

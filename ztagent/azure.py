@@ -27,6 +27,7 @@ from ztagent.models import (
     Sensitivity,
     TrustGraph,
 )
+from ztagent.rules import PIM_ELIGIBLE_UNREAD
 
 ARM = "https://management.azure.com"
 MANAGEMENT_GROUPS = "/providers/Microsoft.Management/managementGroups/"
@@ -105,6 +106,8 @@ def read_activation_policies(graph: TrustGraph, token: str) -> None:
     for grant in list(graph.grants.values()):
         if not grant.pim or grant.activation_read or not grant.role_definition_id:
             continue
+        if grant.mechanism == Mechanism.DIRECTORY_ROLE:
+            continue
         scope = grant.resource_id
         if scope not in by_scope:
             try:
@@ -130,12 +133,13 @@ def read_activation_policies(graph: TrustGraph, token: str) -> None:
             rules = policies[policy_id]
         if rules is None:
             continue
-        controls, maximum = activation_policy(rules)
+        controls, maximum, context = activation_policy(rules)
         graph.grants[grant.id] = replace(
             grant,
             activation_controls=controls,
             activation_read=True,
             activation_max=maximum,
+            activation_context=context,
         )
 
 
@@ -157,11 +161,12 @@ def policy_rules(assignments: list[dict], definition_id: str) -> tuple[list[dict
     return None, ""
 
 
-def activation_policy(rules: list[dict]) -> tuple[tuple[str, ...], str]:
-    """What a person must do to activate the role, and the longest activation."""
+def activation_policy(rules: list[dict]) -> tuple[tuple[str, ...], str, str]:
+    """What a person must do to activate the role, the longest activation, and the authentication context."""
 
     found: set[str] = set()
     maximum = ""
+    context = ""
     for rule in rules:
         if not isinstance(rule, dict):
             continue
@@ -181,10 +186,11 @@ def activation_policy(rules: list[dict]) -> tuple[tuple[str, ...], str]:
         elif rule_id == "authenticationcontext_enduser_assignment":
             if rule.get("isEnabled") and rule.get("claimValue"):
                 found.add("authentication_context")
+                context = str(rule["claimValue"])
         elif rule_id == "expiration_enduser_assignment":
             maximum = _duration(str(rule.get("maximumDuration") or ""))
     order = ("approval", "mfa", "authentication_context", "justification", "ticket")
-    return tuple(item for item in order if item in found), maximum
+    return tuple(item for item in order if item in found), maximum, context
 
 
 def _duration(text: str) -> str:
@@ -212,7 +218,7 @@ def _read_pim_and_denies(
         for instance in _arm_values(token, _at_scope(scope, "roleEligibilityScheduleInstances", "2020-10-01")):
             _add_assignment(graph, token, instance, roles, applies_to=scope, pim="eligible")
     except ConnectorError:
-        unread.append("PIM eligible assignments")
+        unread.append(PIM_ELIGIBLE_UNREAD)
     try:
         mark_activations(graph, _arm_values(token, _at_scope(scope, "roleAssignmentScheduleInstances", "2020-10-01")))
     except ConnectorError:
