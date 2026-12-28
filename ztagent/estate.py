@@ -35,6 +35,7 @@ def graph_to_dict(graph: TrustGraph) -> dict[str, Any]:
             for policy in graph.access_policies
         ],
         "memberships": {person: list(groups) for person, groups in graph.memberships.items()},
+        "catalog": None if graph.catalog is None else dict(graph.catalog),
     }
 
 
@@ -52,6 +53,9 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
         str(person): tuple(str(group) for group in groups)
         for person, groups in (raw.get("memberships") or {}).items()
     }
+    catalog = raw.get("catalog")
+    if isinstance(catalog, dict):
+        graph.catalog = {str(key): str(value) for key, value in catalog.items()}
     for item in raw.get("principals", []):
         graph.add_principal(
             Principal(
@@ -74,6 +78,13 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 identity_resource_id=item.get("identity_resource_id"),
                 members_read=bool(item.get("members_read", True)),
                 member_ids=tuple(str(member) for member in item.get("member_ids") or ()),
+                nested_ids=tuple(str(group) for group in item.get("nested_ids") or ()),
+                access_unread=tuple(str(value) for value in item.get("access_unread") or ()),
+                fixed_membership=bool(item.get("fixed_membership", False)),
+                locks=tuple(str(value) for value in item.get("locks") or ()),
+                registration_id=str(item.get("registration_id") or ""),
+                registration_owner_ids=tuple(str(owner) for owner in item.get("registration_owner_ids") or ()),
+                app_roles=tuple(str(value) for value in item.get("app_roles") or ()),
             )
         )
     for item in raw.get("resources", []):
@@ -130,6 +141,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 activation_read=bool(item.get("activation_read", False)),
                 activation_max=str(item.get("activation_max") or ""),
                 activation_context=str(item.get("activation_context") or ""),
+                powers=None if item.get("powers") is None else tuple(str(value) for value in item["powers"]),
             )
         )
     return graph
@@ -185,6 +197,13 @@ def _principal(item: Principal) -> dict[str, Any]:
         "identity_resource_id": item.identity_resource_id,
         "members_read": item.members_read,
         "member_ids": list(item.member_ids),
+        "nested_ids": list(item.nested_ids),
+        "access_unread": list(item.access_unread),
+        "fixed_membership": item.fixed_membership,
+        "locks": list(item.locks),
+        "registration_id": item.registration_id,
+        "registration_owner_ids": list(item.registration_owner_ids),
+        "app_roles": list(item.app_roles),
     }
 
 
@@ -231,6 +250,8 @@ def _grant(item: Grant) -> dict[str, Any]:
         "activation_max": item.activation_max,
         "activation_context": item.activation_context,
     }
+    if item.powers is not None:
+        payload["powers"] = list(item.powers)
     if item.role is not None:
         payload["role"] = _role_to_dict(item.role)
     if item.exception is not None:

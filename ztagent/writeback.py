@@ -13,7 +13,7 @@ from dataclasses import replace
 
 from ztagent.identities import identity_for
 from ztagent.models import DecisionPacket, Disposition, TrustGraph
-from ztagent.sideeffects import apply_fix, clone_graph
+from ztagent.sideeffects import PERMISSION_RULES, apply_fix, clone_graph
 
 
 class WriteBackError(Exception):
@@ -95,9 +95,17 @@ def _graph_write(rule_id: str, packet: dict | None, principal_id: str) -> str:
     if rule_id == "owner_can_add_credential":
         owner_id = "" if packet is None else str(packet.get("principal_id") or "")
         owned_id = "" if packet is None else str((packet.get("evidence") or {}).get("owned_id") or "")
+        details = {} if packet is None else packet.get("evidence") or {}
+        registration_id = str(details.get("registration_id") or "")
         if owner_id and owned_id:
-            _graph_delete(f"/servicePrincipals/{owned_id}/owners/{owner_id}/$ref")
-            return f"Removed owner {owner_id} from {owned_id}."
+            done = []
+            if details.get("owner_of") != "registration":
+                _graph_delete(f"/servicePrincipals/{owned_id}/owners/{owner_id}/$ref")
+                done.append(f"Removed owner {owner_id} from {owned_id}.")
+            if registration_id:
+                _graph_delete(f"/applications/{registration_id}/owners/{owner_id}/$ref")
+                done.append(f"Removed owner {owner_id} from the app registration {registration_id}.")
+            return " ".join(done)
     if rule_id == "unowned_principal":
         person_id = "" if packet is None else str((packet.get("evidence") or {}).get("proposed_person_id") or "")
         owned_id = principal_id
@@ -107,7 +115,20 @@ def _graph_write(rule_id: str, packet: dict | None, principal_id: str) -> str:
                 {"@odata.id": f"https://graph.microsoft.com/v1.0/directoryObjects/{person_id}"},
             )
             return f"Assigned owner {person_id} to {owned_id}."
-    if rule_id == "unguarded_activation" or (
+    evidence = {} if packet is None else packet.get("evidence") or {}
+    if evidence.get("fix_grant_ids") or evidence.get("fix_member_id"):
+        # The packet's grant is the group's own assignment, which every member uses. The fix is on the group.
+        return (
+            "This path runs through a group. In Entra, change the group's PIM settings, owners, or members, "
+            "or the permission or role that opens it, as the task says. The live group, its assignment, and "
+            "the permission were not changed."
+        )
+    if rule_id in PERMISSION_RULES:
+        return (
+            "Change this permission or role in Entra, as the task says. Whatever depends on it can stop "
+            "working, so the live permission or role was not changed."
+        )
+    if rule_id in {"unguarded_activation", "group_path_to_role"} or (
         rule_id in {"managed_identity_use", "managed_identity_attach"}
         and packet is not None
         and (packet.get("evidence") or {}).get("pim")

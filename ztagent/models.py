@@ -22,6 +22,7 @@ class ResourceKind(str, Enum):
     DATA = "data"
     DIRECTORY_ROLE = "directory_role"
     TOOL = "tool"
+    GROUP = "group"
 
 
 class Sensitivity(str, Enum):
@@ -97,6 +98,22 @@ class Principal:
     identity_resource_id: str | None = None
     members_read: bool = True
     member_ids: tuple[str, ...] = ()
+    # For a group: the groups inside it, at any depth.
+    nested_ids: tuple[str, ...] = ()
+    # For a group: which ways in were not read, such as "the owners".
+    access_unread: tuple[str, ...] = ()
+    # For a group: a rule or an on-premises directory sets the members, so an owner cannot add one.
+    fixed_membership: bool = False
+    # For a group: what limits who can change its members. Any of synced, dynamic, role_assignable,
+    # restricted, and unified for a Microsoft 365 group.
+    # For a person: restricted. For an application: credentials when an app instance lock protects its
+    # service principal, elsewhere when it is registered in another tenant, and agent for an agent identity.
+    locks: tuple[str, ...] = ()
+    # For an application: its app registration in this tenant, or the blueprint of an agent identity.
+    registration_id: str = ""
+    registration_owner_ids: tuple[str, ...] = ()
+    # For an API: the application permissions it exposes. Microsoft Graph's are not kept.
+    app_roles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -168,7 +185,8 @@ class Grant:
     last_used_days: int | None = None
     exception: AccessException | None = None
     # Resources where Azure listed this assignment with atScope(), even when
-    # the scope chain between them is not on the map.
+    # the scope chain between them is not on the map. For an Entra role scoped to
+    # part of the directory, the groups and applications inside that scope.
     applies_to: tuple[str, ...] = ()
     role: RolePermissions | None = None
     condition: str = ""
@@ -182,6 +200,8 @@ class Grant:
     activation_max: str = ""
     # The authentication context label, such as c1. Conditional Access decides what it asks for.
     activation_context: str = ""
+    # For an Entra role: what its definition lets the holder change. None when that was not read.
+    powers: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -318,6 +338,8 @@ class TrustGraph:
     access_policies: tuple[AccessPolicy, ...] | None = None
     # The groups named by those policies that each person belongs to. A missing person was not read.
     memberships: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # What entitlement management catalogs hold, by id. None means they were not read.
+    catalog: dict[str, str] | None = None
 
     def add_principal(self, principal: Principal) -> None:
         if principal.id in self.principals:
@@ -345,11 +367,8 @@ class TrustGraph:
             raise KeyError(f"unknown principal {principal_id}") from exc
 
     def owners_of(self, principal: Principal) -> tuple[str, ...]:
-        if principal.owner_ids:
-            return principal.owner_ids
-        if principal.owner_id:
-            return (principal.owner_id,)
-        return ()
+        held = principal.owner_ids or ((principal.owner_id,) if principal.owner_id else ())
+        return tuple(dict.fromkeys((*held, *principal.registration_owner_ids)))
 
     def hosts_of(self, principal: Principal) -> tuple[str, ...]:
         if principal.host_resource_ids:
@@ -365,13 +384,23 @@ class TrustGraph:
             if group.kind == PrincipalKind.GROUP and principal_id in group.member_ids
         }
 
-    def denied(self, resource_id: str, principal_id: str, operation: str, data: bool = False) -> bool:
-        """True when a deny assignment on the resource blocks the operation for the principal."""
+    def denied(
+        self,
+        resource_id: str,
+        principal_id: str,
+        operation: str,
+        data: bool = False,
+        joined: frozenset[str] | set[str] = frozenset(),
+    ) -> bool:
+        """True when a deny assignment on the resource blocks the operation for the principal.
+
+        `joined` names groups the principal would be in by the time it acts.
+        """
 
         resource = self.resources.get(resource_id)
         if resource is None or not resource.denies:
             return False
-        ids = {principal_id} | self.groups_of(principal_id)
+        ids = {principal_id} | self.groups_of(principal_id) | joined
         return any(rule.blocks(operation, data, ids) for rule in resource.denies)
 
     def reaches(self, grant: Grant, resource_id: str) -> bool:

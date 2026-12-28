@@ -7,9 +7,32 @@ owners inside the grace window are watch.
 
 from __future__ import annotations
 
+import re
 from typing import Callable
 
 from ztagent.conditional import ContextCheck, context_check
+from ztagent.groups import (
+    APPS,
+    CANNOT_ACTIVATE,
+    OWNER,
+    PEOPLE,
+    Route,
+    gets_through_group,
+    guards_everyone,
+    has_active_person,
+    is_step,
+    is_writer,
+    joined_only_through_steps,
+    opens,
+    remembered,
+    role_scope,
+    routes,
+    scope_unread,
+    step_group,
+    unchanged,
+    unread_ways,
+    ways_into,
+)
 from ztagent.models import (
     Disposition,
     Grant,
@@ -24,8 +47,17 @@ from ztagent.models import (
 )
 from ztagent.policy import (
     COLD_DAYS,
+    CREDENTIAL_POWERS,
+    DATA_APP_ROLES,
+    ELIGIBILITY_WRITER,
     OWNER_GRACE_DAYS,
+    PRIVILEGED_ROLES,
+    RESETS,
+    ROLE_WRITERS,
     SECRET_MAX_DAYS,
+    SETTING_POWERS,
+    TIER_ZERO,
+    USER_POWERS,
     DRIFT_DAYS,
     is_broad,
     is_cold,
@@ -72,8 +104,23 @@ APP_CREDENTIAL_MECHANISMS = frozenset(
     }
 )
 
+# A person accepts these. They stay on the ranking until a later map reads what is missing.
+UNREAD_RULES = frozenset(
+    {
+        "managed_identity_host_unread",
+        "managed_identity_rbac_unread",
+        "managed_identity_group_unread",
+        "role_group_unread",
+    }
+)
+
 
 def evaluate(graph: TrustGraph) -> list[RuleHit]:
+    with unchanged(graph):
+        return _evaluate(graph)
+
+
+def _evaluate(graph: TrustGraph) -> list[RuleHit]:
     hits: list[RuleHit] = []
     for grant in graph.grants.values():
         principal = graph.principal(grant.principal_id)
@@ -85,17 +132,24 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         if fresh is not None:
             hits.append(fresh)
         # Delegation and a brand-new broad tool already name the grant.
-        # The broader consent rule covers the same edge once those two do not.
-        if delegation is None and fresh is None:
+        # So does a permission that hands out Entra roles. The broader consent rule covers the rest.
+        assigns = _permission_to_role(principal, grant, resource)
+        if assigns is not None:
+            hits.append(assigns)
+        if delegation is None and fresh is None and assigns is None:
             broad = _broad_data_consent(principal, grant, resource)
             if broad is not None:
                 hits.append(broad)
-        standing = _standing_privileged_role(principal, grant, resource)
+        standing = _standing_privileged_role(graph, principal, grant, resource)
         if standing is not None:
             hits.append(standing)
         unguarded = _unguarded_activation(graph, principal, grant, resource)
         if unguarded is not None:
             hits.append(unguarded)
+        hits.extend(_group_path_to_role(graph, principal, grant, resource))
+        unknown = _role_group_unread(graph, principal, grant, resource)
+        if unknown is not None:
+            hits.append(unknown)
         expired = _expired_exception(principal, grant, resource)
         if expired is not None:
             hits.append(expired)
@@ -117,7 +171,7 @@ def evaluate(graph: TrustGraph) -> list[RuleHit]:
         unread = _managed_identity_unread(graph, principal)
         if unread is not None:
             hits.append(unread)
-    return hits
+    return _with_group_permissions(graph, _with_takeovers(graph, hits))
 
 
 def accountable(principal: Principal) -> bool:
@@ -133,11 +187,26 @@ def accountable(principal: Principal) -> bool:
 
 
 def graph_owners(principal: Principal) -> tuple[str, ...]:
-    if principal.owner_ids:
-        return principal.owner_ids
-    if principal.owner_id:
-        return (principal.owner_id,)
-    return ()
+    """The owners of the service principal, then the owners of its app registration."""
+
+    return tuple(dict.fromkeys((*_instance_owners(principal), *principal.registration_owner_ids)))
+
+
+def _instance_owners(principal: Principal) -> tuple[str, ...]:
+    return principal.owner_ids or ((principal.owner_id,) if principal.owner_id else ())
+
+
+def credential_owners(principal: Principal) -> tuple[str, ...]:
+    """The owners who can add a credential.
+
+    An app instance lock protects the service principal, so an owner of only that
+    cannot add one. An owner of the app registration still can. An agent identity
+    signs in with its blueprint's credentials, so only the blueprint's owners count.
+    """
+
+    if {"credentials", "agent"} & set(principal.locks):
+        return principal.registration_owner_ids
+    return graph_owners(principal)
 
 
 def graph_hosts(principal: Principal) -> tuple[str, ...]:
@@ -166,46 +235,434 @@ def proposed_person(graph: TrustGraph) -> Principal | None:
     return max(humans, key=weight)
 
 
-def credential_grant(graph: TrustGraph, principal: Principal) -> Grant | None:
-    """The hottest grant a stolen app credential could exercise."""
+def credential_grant(
+    graph: TrustGraph, principal: Principal, beyond: tuple[Grant, ...] = (), deep: bool = True
+) -> Grant | None:
+    """The hottest grant a stolen app credential could exercise, held directly or through a group.
 
-    grants = [
-        grant
-        for grant in graph.grants.values()
-        if grant.principal_id == principal.id and grant.mechanism in APP_CREDENTIAL_MECHANISMS
-    ]
-    if not grants:
-        return None
+    `beyond` names grants someone already has, so what those give is left out.
+    """
 
-    def sort_key(grant: Grant) -> tuple[int, int, str]:
-        resource = graph.resource(grant.resource_id)
-        capable = 1 if is_broad(grant.permission) or is_privileged(grant.permission) else 0
-        return (resource.sensitivity.weight, capable, grant.id)
-
-    return max(grants, key=sort_key)
+    hosts = graph_hosts(principal)
+    return _hottest(
+        graph,
+        principal,
+        [
+            grant
+            for grant in held_grants(graph, principal)
+            if (
+                grant.mechanism in APP_CREDENTIAL_MECHANISMS
+                # An Azure role on the resource that runs the identity leads nowhere new.
+                or (grant.mechanism == Mechanism.GROUP and grant.resource_id not in hosts)
+            )
+            and not any(_already_holds(graph, grant, item) for item in beyond)
+        ],
+        deep,
+    )
 
 
 def hottest_grant(graph: TrustGraph, principal: Principal) -> Grant | None:
-    grants = [grant for grant in graph.grants.values() if grant.principal_id == principal.id]
+    return _hottest(graph, principal, held_grants(graph, principal))
+
+
+def _hottest(graph: TrustGraph, principal: Principal, grants: list[Grant], deep: bool = True) -> Grant | None:
     if not grants:
         return None
 
-    def sort_key(grant: Grant) -> tuple[int, int, str]:
-        resource = graph.resource(grant.resource_id)
+    def sort_key(grant: Grant) -> tuple[bool, int, int, bool, str]:
         capable = 1 if is_broad(grant.permission) or is_privileged(grant.permission) else 0
-        return (resource.sensitivity.weight, capable, grant.id)
+        # A permission that hands out any Entra role outranks what the application holds now.
+        assigns = grant.permission in ROLE_WRITERS
+        worth = reach(graph, grant, deep).weight
+        return (assigns, worth, capable, grant.principal_id == principal.id, grant.id)
 
     return max(grants, key=sort_key)
 
 
-def reaches_sensitive(graph: TrustGraph, principal: Principal) -> bool:
-    for grant in graph.grants.values():
-        if grant.principal_id != principal.id:
+def reach(graph: TrustGraph, grant: Grant, deep: bool = True) -> Sensitivity:
+    """How sensitive the grant is once it is used to get more access.
+
+    `deep` follows a grant that takes over other applications or people. It is
+    off for those, so two of them cannot follow each other forever.
+    """
+
+    found = graph.resource(grant.resource_id).sensitivity
+    if grant.permission in ROLE_WRITERS or _is_tier_zero(grant):
+        return Sensitivity.CRITICAL
+    powers = opens(grant)
+    if powers == {"packages"} and _catalog_is_critical(graph):
+        return Sensitivity.CRITICAL
+    if deep and powers:
+        worths = [reach(graph, held, deep=False) for _, held in _apps_opened(graph, grant)]
+        worths += [worth for _, _, worth in _apis_opened(graph, grant)]
+        worths += [reach(graph, held, deep=False) for _, held, _ in _people_opened(graph, grant)]
+        worths += [reach(graph, held, deep=False) for _, held in _guards_opened(graph, grant)]
+        found = max([found, *worths], key=lambda item: item.weight)
+    return found
+
+
+def _is_tier_zero(grant: Grant) -> bool:
+    return grant.mechanism == Mechanism.DIRECTORY_ROLE and grant.permission in TIER_ZERO
+
+
+def _catalog_is_critical(graph: TrustGraph) -> bool:
+    """True when a catalog can hand out something critical, or the map did not read what it holds."""
+
+    if graph.catalog is None:
+        return True
+    critical = PRIVILEGED_ROLES | {"Microsoft Graph"}
+    return any(
+        name in critical
+        or (item in graph.resources and graph.resources[item].sensitivity == Sensitivity.CRITICAL)
+        for item, name in graph.catalog.items()
+    )
+
+
+def _apps_opened(graph: TrustGraph, grant: Grant) -> list[tuple[Principal, Grant]]:
+    """The applications the grant can add a credential to, each with the strongest access it holds.
+
+    Azure manages the credentials of a managed identity, so it is not one of them.
+    """
+
+    if not opens(grant) & CREDENTIAL_POWERS:
+        return []
+    return list(remembered(graph, ("apps", grant), lambda: _find_apps_opened(graph, grant)))
+
+
+def _find_apps_opened(graph: TrustGraph, grant: Grant) -> list[tuple[Principal, Grant]]:
+    held: dict[str, list[Grant]] = {}
+    tied: set[str] = set()
+    for item in graph.grants.values():
+        if is_step(item) or is_writer(item):
+            tied.add(item.principal_id)
+        if not is_step(item) and item.mechanism in APP_CREDENTIAL_MECHANISMS | {Mechanism.GROUP}:
+            held.setdefault(item.principal_id, []).append(item)
+    for group in graph.principals.values():
+        if group.kind == PrincipalKind.GROUP:
+            tied.update(group.member_ids)
+    scoped = bool(role_scope(grant))
+    powers = opens(grant)
+    found: list[tuple[Principal, Grant]] = []
+    for app in graph.principals.values():
+        if app.kind != PrincipalKind.SERVICE_PRINCIPAL or app.id == grant.principal_id:
             continue
+        if (scoped and app.id not in grant.applies_to) or not _can_add_credential(powers, app):
+            continue
+        best = (
+            credential_grant(graph, app, deep=False)
+            if app.id in tied
+            else _hottest(graph, app, held.get(app.id, []), deep=False)
+        )
+        if best is not None and _capable(best, graph.resource(best.resource_id)):
+            found.append((app, best))
+    return sorted(
+        found,
+        key=lambda pair: (
+            pair[1].permission not in ROLE_WRITERS,
+            -reach(graph, pair[1], deep=False).weight,
+            pair[0].name,
+        ),
+    )
+
+
+def _can_add_credential(powers: frozenset[str], app: Principal) -> bool:
+    """True when the powers cover the app registration, or a service principal that no lock protects."""
+
+    if "agent" in app.locks:
+        return "agent_credentials" in powers and "elsewhere" not in app.locks
+    if "credentials" in powers and "elsewhere" not in app.locks:
+        return True
+    return "instance_credentials" in powers and "credentials" not in app.locks
+
+
+def _apis_opened(graph: TrustGraph, grant: Grant) -> list[tuple[str, str, Sensitivity]]:
+    """The sensitive APIs, except Microsoft Graph, whose application permissions the grant can assign."""
+
+    if "app_roles" not in opens(grant):
+        return []
+    return list(remembered(graph, ("apis", role_scope(grant), grant.applies_to), lambda: _find_apis(graph, grant)))
+
+
+def _find_apis(graph: TrustGraph, grant: Grant) -> list[tuple[str, str, Sensitivity]]:
+    found: dict[str, tuple[str, str, Sensitivity]] = {}
+
+    def add(api_id: str, name: str, role: str, sensitivity: Sensitivity) -> None:
+        if api_id not in found and (not role_scope(grant) or api_id in grant.applies_to):
+            found[api_id] = (name, role, sensitivity)
+
+    for api in graph.principals.values():
+        if not api.app_roles:
+            continue
+        known = graph.resources.get(api.id)
+        worth = known.sensitivity if known is not None else Sensitivity.MODERATE
+        data = next((role for role in api.app_roles if role in DATA_APP_ROLES), "")
+        if data and worth.weight < Sensitivity.HIGH.weight:
+            worth = Sensitivity.HIGH
+        if worth in SENSITIVE:
+            add(api.id, api.name, data or api.app_roles[0], worth)
+    for held in graph.grants.values():
+        resource = graph.resource(held.resource_id)
+        if (
+            held.mechanism == Mechanism.OAUTH_CONSENT
+            and resource.kind == ResourceKind.APP
+            and resource.sensitivity in SENSITIVE
+            and resource.name != "Microsoft Graph"
+        ):
+            add(resource.id, resource.name, held.permission, resource.sensitivity)
+    return sorted(found.values(), key=lambda item: (-item[2].weight, item[0]))
+
+
+def _usable(graph: TrustGraph, grant: Grant, person_id: str, mfa_opens: bool) -> bool:
+    """live_grant, for someone who signs in as the person and may be able to answer MFA as them."""
+
+    if live_grant(graph, grant, person_id):
+        return True
+    if not mfa_opens or not grant.pim or not grant.activation_read or "approval" in grant.activation_controls:
+        return False
+    check = _context(graph, grant, person_id)
+    return "mfa" in grant.activation_controls if check is None else check.mfa_only
+
+
+def _people_access(graph: TrustGraph, mfa_opens: bool) -> dict[str, list[tuple[Grant, str]]]:
+    """What each person can use, and how: held, through a group, a managed identity, or an application they own."""
+
+    return remembered(graph, ("people", mfa_opens), lambda: _find_people_access(graph, mfa_opens))
+
+
+def _find_people_access(graph: TrustGraph, mfa_opens: bool) -> dict[str, list[tuple[Grant, str]]]:
+    found: dict[str, list[tuple[Grant, str]]] = {}
+
+    def add(person_id: str, held: Grant | None, how: str) -> None:
+        if held is not None and _capable(held, graph.resource(held.resource_id)):
+            found.setdefault(person_id, []).append((held, how))
+
+    hosts = [
+        (identity, host)
+        for identity in graph.principals.values()
+        if identity.kind == PrincipalKind.WORKLOAD
+        for host in graph_hosts(identity)
+        if host in graph.resources
+    ]
+    for held in graph.grants.values():
+        if is_step(held):
+            continue
+        runs = [item for item in hosts if graph.reaches(held, item[1])] if azure_access(held, held.resource_id) else []
+        if not runs and not _capable(held, graph.resource(held.resource_id)):
+            continue
+        for route in routes(graph, held):
+            person = route.person
+            if person.kind != PrincipalKind.HUMAN:
+                continue
+            if not all(_usable(graph, item, person.id, mfa_opens) for item in (*route.steps, held)):
+                continue
+            add(person.id, held, "" if route.group is None else f" through the group {route.group.name}")
+            for identity, host in runs:
+                if access_for(graph, held, host, person.id, route.joined):
+                    data = credential_grant(graph, identity, (held,), deep=False)
+                    add(person.id, data, f" through the managed identity {identity.name}")
+    for app in graph.principals.values():
+        if app.kind not in CREDENTIAL_KINDS or app.kind == PrincipalKind.WORKLOAD:
+            continue
+        for owner_id in credential_owners(app):
+            owner = graph.principals.get(owner_id)
+            if owner is not None and owner.kind == PrincipalKind.HUMAN:
+                add(owner.id, credential_grant(graph, app, deep=False), f" as an owner of {app.name}")
+    return found
+
+
+def _protected_people(graph: TrustGraph) -> tuple[dict[str, set[str]], set[str]]:
+    """The standing Entra roles of each person, and who is in or owns a group that can hold an Entra role.
+
+    Only a few roles can reset those people. A role someone is only eligible for is not counted.
+    """
+
+    return remembered(graph, "protected", lambda: _find_protected_people(graph))
+
+
+def _find_protected_people(graph: TrustGraph) -> tuple[dict[str, set[str]], set[str]]:
+    held: dict[str, set[str]] = {}
+    for grant in graph.grants.values():
+        if grant.mechanism == Mechanism.DIRECTORY_ROLE and grant.standing:
+            held.setdefault(grant.principal_id, set()).add(grant.permission)
+    guarded = {
+        group.id: group
+        for group in graph.principals.values()
+        if group.kind == PrincipalKind.GROUP and ("role_assignable" in group.locks or group.id in held)
+    }
+    inside = {member for group in guarded.values() for member in group.member_ids}
+    inside |= {
+        grant.principal_id
+        for grant in graph.grants.values()
+        if is_step(grant) and grant.standing and grant.permission == OWNER and step_group(grant) in guarded
+    }
+    return held, inside
+
+
+def _can_sign_in_as(graph: TrustGraph, grant: Grant, person: Principal) -> bool:
+    """True when the grant can reset how the person signs in. Follows Microsoft's "Who can reset passwords" table."""
+
+    powers, scope = opens(grant), role_scope(grant)
+    if "federation" in powers and not scope:
+        return True
+    if scope and person.id not in grant.applies_to:
+        return False
+    in_unit = scope.lower().startswith("/administrativeunits/")
+    if "restricted" in person.locks and not in_unit:
+        return False
+    if "all_passwords" in powers:
+        return True
+    if "passwords" not in powers:
+        return False
+    allowed = RESETS.get(grant.permission, frozenset())
+    if in_unit and grant.permission != "User Administrator":
+        # Scoped to a unit, the other roles reset only people who hold no role.
+        allowed = frozenset()
+    held, inside = _protected_people(graph)
+    return person.id not in inside and held.get(person.id, set()) <= allowed
+
+
+def _people_opened(graph: TrustGraph, grant: Grant) -> list[tuple[Principal, Grant, str]]:
+    """The people the grant can sign in as, each with the strongest access they have and how they have it."""
+
+    if not opens(grant) & USER_POWERS:
+        return []
+    return list(remembered(graph, ("signs in as", grant), lambda: _find_people_opened(graph, grant)))
+
+
+def _find_people_opened(graph: TrustGraph, grant: Grant) -> list[tuple[Principal, Grant, str]]:
+    def strength(item: tuple[Grant, str]) -> tuple[bool, int, bool, str]:
+        held, _ = item
+        privileged = is_privileged(held.permission) or is_broad(held.permission)
+        return held.permission in ROLE_WRITERS, reach(graph, held, deep=False).weight, privileged, held.id
+
+    everyone = _people_access(graph, bool(opens(grant) & {"methods", "federation"}))
+    holder = graph.principal(grant.principal_id)
+    own = held_grants(graph, holder) if holder.kind in APPS else [held for held, _ in everyone.get(holder.id, [])]
+    has = {(held.permission, held.resource_id) for held in (grant, *own)}
+    found: list[tuple[Principal, Grant, str]] = []
+    for person_id, access in everyone.items():
+        person = graph.principal(person_id)
+        # What the holder already has gives nothing new, whoever else holds it.
+        access = [item for item in access if (item[0].permission, item[0].resource_id) not in has]
+        if person_id == grant.principal_id or not access or not _can_sign_in_as(graph, grant, person):
+            continue
+        found.append((person, *max(access, key=strength)))
+    return sorted(found, key=lambda item: (-strength(item[1:])[1], not strength(item[1:])[2], item[0].name))
+
+
+def _guards_opened(graph: TrustGraph, grant: Grant) -> list[tuple[Grant, Grant]]:
+    """The PIM grants whose approval or MFA the grant can switch off, each with the access it guards."""
+
+    if not opens(grant) & SETTING_POWERS or role_scope(grant):
+        return []
+    return list(remembered(graph, ("guards", opens(grant)), lambda: _find_guards(graph, opens(grant))))
+
+
+def _find_guards(graph: TrustGraph, powers: frozenset[str]) -> list[tuple[Grant, Grant]]:
+    found: list[tuple[Grant, Grant]] = []
+    for held in graph.grants.values():
+        if not held.pim or live_grant(graph, held):
+            continue
+        by_context = "authentication_context" in held.activation_controls and not (
+            {"approval", "mfa"} & set(held.activation_controls)
+        )
+        setting = (
+            "group_settings"
+            if is_step(held)
+            else "role_settings"
+            if held.mechanism == Mechanism.DIRECTORY_ROLE
+            else ""
+        )
+        if setting not in powers and not (by_context and "access_policies" in powers):
+            continue
+        behind = [held]
+        if is_step(held):
+            group_id = step_group(held)
+            behind = [
+                item
+                for item in graph.grants.values()
+                if not is_step(item)
+                and (
+                    item.principal_id == group_id or group_id in graph.principal(item.principal_id).nested_ids
+                )
+            ]
+        behind = [item for item in behind if _capable(item, graph.resource(item.resource_id))]
+        if behind:
+            found.append((held, max(behind, key=lambda item: (reach(graph, item, deep=False).weight, item.id))))
+    return sorted(found, key=lambda pair: (-reach(graph, pair[1], deep=False).weight, pair[0].id))
+
+
+def held_grants(graph: TrustGraph, principal: Principal) -> list[Grant]:
+    """What the principal holds. For an application, that includes what its groups hold."""
+
+    return list(remembered(graph, ("held", principal.id), lambda: _find_held(graph, principal)))
+
+
+def _find_held(graph: TrustGraph, principal: Principal) -> list[Grant]:
+    direct = [
+        grant for grant in graph.grants.values() if grant.principal_id == principal.id and not is_step(grant)
+    ]
+    groups = _groups_open_to(graph, principal)
+    if not groups:
+        return direct
+    written = {
+        group_id
+        for group_id in groups
+        if any(
+            holder.id == principal.id and any(is_writer(step) for step in steps)
+            for holder, steps in ways_into(graph, group_id)
+        )
+    }
+    return direct + [
+        grant
+        for grant in graph.grants.values()
+        if grant.principal_id in groups
+        and not is_step(grant)
+        and (gets_through_group(principal, grant) or grant.principal_id in written)
+        and live_grant(graph, grant, principal.id)
+    ]
+
+
+def _groups_open_to(graph: TrustGraph, principal: Principal) -> set[str]:
+    """The groups an application is in, or can change as an owner or through a permission or role."""
+
+    if principal.kind not in APPS:
+        return set()
+    tied = graph.groups_of(principal.id) or any(
+        grant.principal_id == principal.id and (is_step(grant) or is_writer(grant))
+        for grant in graph.grants.values()
+    )
+    if not tied:
+        return set()
+    return {
+        group.id
+        for group in graph.principals.values()
+        if group.kind == PrincipalKind.GROUP
+        and any(
+            holder.id == principal.id and all(live_grant(graph, step, principal.id) for step in steps)
+            for holder, steps in ways_into(graph, group.id)
+        )
+    }
+
+
+def _through(graph: TrustGraph, principal: Principal, grant: Grant) -> str:
+    """Name the group when the principal holds the grant through one."""
+
+    return "" if grant.principal_id == principal.id else f" through the group {graph.principal(grant.principal_id).name}"
+
+
+def _who(principal: Principal) -> str:
+    return "Application" if principal.kind in APPS else "Person"
+
+
+def reaches_sensitive(graph: TrustGraph, principal: Principal) -> bool:
+    for grant in held_grants(graph, principal):
+        if grant.permission in ROLE_WRITERS:
+            return True
         resource = graph.resource(grant.resource_id)
         if resource.sensitivity in SENSITIVE:
             return True
-        if is_broad(grant.permission) or is_privileged(grant.permission):
+        if _capable(grant, resource):
             return True
     return False
 
@@ -267,16 +724,13 @@ def _grant_impact(principal: Principal, grant: Grant, resource: Resource) -> str
 
 
 def _principal_impact(graph: TrustGraph, principal: Principal) -> str:
-    grants = sorted(
-        (grant for grant in graph.grants.values() if grant.principal_id == principal.id),
-        key=lambda grant: grant.id,
-    )
+    grants = sorted(held_grants(graph, principal), key=lambda grant: grant.id)
     if not grants:
         return f"{principal.name} has no grants"
     parts = []
     for grant in grants:
         resource = graph.resource(grant.resource_id)
-        parts.append(f"{grant.permission} on {resource.name}")
+        parts.append(f"{grant.permission} on {resource.name}{_through(graph, principal, grant)}")
     return f"{principal.name}: " + "; ".join(parts)
 
 
@@ -395,8 +849,590 @@ def _broad_data_consent(
     )
 
 
+def _permission_to_role(principal: Principal, grant: Grant, resource: Resource) -> RuleHit | None:
+    """Rank an application permission that lets the application give itself any Entra role."""
+
+    power = ROLE_WRITERS.get(grant.permission)
+    if power is None or principal.kind not in APPS or grant.mechanism not in APP_CREDENTIAL_MECHANISMS:
+        return None
+    title = "Application can give itself any Entra role"
+    then = "It does not need a role or an activation first."
+    if grant.permission == ELIGIBILITY_WRITER:
+        title = "Application can make a user eligible for any Entra role"
+        then = (
+            "The user still has to activate the role, so approval or MFA in that role's PIM settings applies. "
+            "The map reads those settings only for roles that someone already holds in PIM."
+        )
+    return _hit(
+        rule_id="permission_to_role",
+        scope="grant",
+        disposition=Disposition.APPROVE,
+        title=title,
+        summary=(
+            f"{principal.name} holds {grant.permission} on {resource.name}. "
+            f"That permission lets it {power}. {then}"
+        ),
+        action=(
+            f"Remove {grant.permission} from {principal.name}, and assign it only the Entra role "
+            f"or the narrower permission that its work needs."
+        ),
+        impact=f"{principal.name} -> any Entra role via {grant.permission}",
+        rollback=f"Restore grant {grant.id} ({grant.permission} on {resource.name}) for {principal.name}.",
+        principal=principal,
+        grant=grant,
+        resource=resource,
+    )
+
+
+def _named(hits: list[RuleHit]) -> tuple[set[str], set[tuple[str, str]]]:
+    """The grants the findings already name, and who each one is about."""
+
+    named: set[str] = set()
+    ranked: set[tuple[str, str]] = set()
+    for hit in hits:
+        ids = {"" if hit.grant is None else hit.grant.id, hit.evidence.get("host_grant_id", "")}
+        for key in ("group_step_ids", "also_grant_ids"):
+            ids.update(hit.evidence.get(key, "").split(","))
+        named |= ids
+        ranked |= {(hit.principal.id, grant_id) for grant_id in ids}
+    return named, ranked
+
+
+def _live_writers(graph: TrustGraph, power: Callable[[Grant], bool]) -> dict[str, Grant]:
+    """The live permissions of applications, and the live Entra roles of anyone, that have the power."""
+
+    kinds = PEOPLE | {PrincipalKind.GROUP}
+    return {
+        grant.id: grant
+        for grant in graph.grants.values()
+        if power(grant)
+        and live_grant(graph, grant)
+        and (
+            graph.principal(grant.principal_id).kind in APPS
+            or (grant.mechanism == Mechanism.DIRECTORY_ROLE and graph.principal(grant.principal_id).kind in kinds)
+        )
+    }
+
+
+def _replace_broad_consent(hits: list[RuleHit], added: list[RuleHit]) -> list[RuleHit]:
+    """A new finding says what the permission reaches, so the general consent finding would repeat it."""
+
+    again = {hit.grant.id for hit in added if hit.grant is not None}
+    kept = [
+        hit
+        for hit in hits
+        if hit.rule_id != "broad_data_consent" or hit.grant is None or hit.grant.id not in again
+    ]
+    return kept + added
+
+
+def _with_takeovers(graph: TrustGraph, hits: list[RuleHit]) -> list[RuleHit]:
+    """Add the permissions and roles that take over applications or people, or weaken what guards a role."""
+
+    writers = _live_writers(graph, lambda grant: bool(opens(grant)))
+    # An owner or a stale secret names the application, not what this grant opens.
+    named, _ = _named([hit for hit in hits if hit.scope == "grant"])
+    consent = {hit.grant.id for hit in hits if hit.rule_id == "broad_data_consent" and hit.grant is not None}
+    added: list[RuleHit] = []
+    for grant in writers.values():
+        powers = opens(grant)
+        apps, apis = _apps_opened(graph, grant), _apis_opened(graph, grant)
+        people, guards = _people_opened(graph, grant), _guards_opened(graph, grant)
+        applications = bool(powers & CREDENTIAL_POWERS)
+        found: list[RuleHit] = []
+        if applications and (apps or apis):
+            found.append(_permission_to_credentials(graph, grant, apps, apis))
+        if people:
+            found.append(_permission_to_users(graph, grant, people))
+        if guards:
+            found.append(_permission_to_settings(graph, grant, guards))
+        if apis and not applications:
+            found.append(_permission_to_app_roles(graph, grant, apis))
+        if not found and not is_writer(grant) and (grant.id not in named or grant.id in consent):
+            # Nothing on the map is reached. The grant is still a way to more, so it stays visible.
+            if applications:
+                found.append(_permission_to_credentials(graph, grant, [], []))
+            elif powers & USER_POWERS:
+                found.append(_permission_to_users(graph, grant, []))
+            elif powers & SETTING_POWERS:
+                found.append(_permission_to_settings(graph, grant, []))
+        added.extend(found)
+    # A directory-wide permission does more than this, so its consent finding stays beside the new one.
+    whole = [hit for hit in added if hit.grant is not None and is_writer(hit.grant) and hit.grant.id in consent]
+    return _replace_broad_consent(hits, [hit for hit in added if hit not in whole]) + whole
+
+
+def _with_group_permissions(graph: TrustGraph, hits: list[RuleHit]) -> list[RuleHit]:
+    """Add the permissions and roles that change who is in groups, for what no other finding names."""
+
+    writers = _live_writers(graph, is_writer)
+    if not writers:
+        return hits
+    named, ranked = _named(hits)
+    reached: dict[str, list[Grant]] = {}
+    for held in graph.grants.values():
+        group = graph.principal(held.principal_id)
+        if is_step(held) or group.kind != PrincipalKind.GROUP:
+            continue
+        if not _capable(held, graph.resource(held.resource_id)):
+            continue
+        for route in routes(graph, held):
+            if route.writer is None:
+                continue
+            packages = opens(route.writer) == {"packages"}
+            if (route.person.id, held.id) in ranked and not packages:
+                continue
+            if route.person.kind in PEOPLE and route.person.id in group.member_ids:
+                # Changing the group gives an active member nothing new.
+                continue
+            found = reached.setdefault(route.writer.id, [])
+            if held not in found and live_route(graph, held, route):
+                found.append(held)
+    added = []
+    for writer_id, writer in writers.items():
+        found = reached.get(writer_id, [])
+        if opens(writer) == {"packages"}:
+            added.append(_permission_to_packages(graph, writer, found))
+        elif found or writer_id not in named:
+            added.append(_permission_to_groups(graph, writer, found))
+    return _replace_broad_consent(hits, added)
+
+
+def _role_name(graph: TrustGraph, grant: Grant) -> str:
+    """The permission, or the role with the part of the directory it is limited to."""
+
+    held = graph.grants.get(grant.id, grant)
+    if held.mechanism == Mechanism.DIRECTORY_ROLE:
+        name = graph.resource(held.resource_id).name
+        if name.startswith(held.permission):
+            return name
+    return held.permission
+
+
+def _access_name(graph: TrustGraph, grant: Grant) -> str:
+    """What a grant gives, and where."""
+
+    if grant.mechanism == Mechanism.DIRECTORY_ROLE:
+        return _role_name(graph, grant)
+    return f"{grant.permission} on {graph.resource(grant.resource_id).name}"
+
+
+def _has_role(graph: TrustGraph, grant: Grant) -> str:
+    """The verb and the permission or role, such as "is eligible in PIM for Groups Administrator"."""
+
+    name = _role_name(graph, grant)
+    if grant.pim == "eligible":
+        return f"is eligible in PIM for {name}"
+    if grant.pim == "activated":
+        return f"has activated {name}" + (f" until {grant.ends}" if grant.ends else "")
+    return f"holds {name}"
+
+
+def _pronouns(principal: Principal) -> tuple[str, str, str]:
+    """Who acts, as an object, as a reflexive, and as the start of a sentence."""
+
+    if principal.kind in APPS:
+        return "it", "itself", "It does"
+    if principal.kind == PrincipalKind.GROUP:
+        return "its members", "themselves", "They do"
+    return "them", "themselves", "They do"
+
+
+def _held_text(graph: TrustGraph, grant: Grant) -> str:
+    principal = graph.principal(grant.principal_id)
+    where = "" if grant.mechanism == Mechanism.DIRECTORY_ROLE else f" on {graph.resource(grant.resource_id).name}"
+    pim = " " + activation_sentence(graph, grant).strip() if grant.pim else ""
+    return f"{principal.name} {_has_role(graph, grant)}{where}.{pim}"
+
+
+def _scope_note(graph: TrustGraph, grant: Grant) -> str:
+    """Say so when the map did not read what a scoped role covers."""
+
+    name = graph.resource(grant.resource_id).name
+    if role_scope(grant) and scope_unread(name) in graph.unread:
+        return " The map did not read what that scope covers, so this can reach more than it shows."
+    return ""
+
+
+def _writer_fix(graph: TrustGraph, grant: Grant, instead: str, narrow: str) -> tuple[str, str]:
+    """How to take the power away: remove it from an application, or make a person's role just-in-time."""
+
+    principal = graph.principal(grant.principal_id)
+    name = _role_name(graph, grant)
+    if grant.mechanism != Mechanism.DIRECTORY_ROLE or principal.kind in APPS:
+        return f"Remove {name} from {principal.name}. {instead}", f"Restore {name} for {principal.name}."
+    if grant.pim:
+        fix, also = _activation_fix(graph, grant, "", principal)
+        return f"{fix}, or {narrow}.{also}", f"Restore the earlier PIM activation settings for {name}."
+    return (
+        f"Make {principal.name}'s standing {name} eligible in PIM, with approval to activate it, or {narrow}.",
+        f"Restore standing {name} for {principal.name}.",
+    )
+
+
+_OWN_GROUPS = "If it only manages certain groups, make it an owner of those groups instead."
+
+
+def _more(words: list[str], total: int) -> str:
+    return _join(words + ([f"{total - len(words)} more"] if total > len(words) else []))
+
+
+def _api_words(apis: list[tuple[str, str, Sensitivity]]) -> str:
+    return _more([f"{role} on {name}" for name, role, _ in apis[:3]], len(apis))
+
+
+def _permission_to_credentials(
+    graph: TrustGraph,
+    grant: Grant,
+    reached: list[tuple[Principal, Grant]],
+    apis: list[tuple[str, str, Sensitivity]],
+) -> RuleHit:
+    principal = graph.principal(grant.principal_id)
+    them, itself, they_do = _pronouns(principal)
+    powers = opens(grant)
+    which = "any application this role is scoped to" if role_scope(grant) else "any other application in the tenant"
+    signs_in = "sign in as it"
+    if not powers & {"credentials", "instance_credentials"}:
+        which, signs_in = "any agent identity blueprint", "sign in as its agent identities"
+    note = _scope_note(graph, grant)
+    summary = (
+        f"{_held_text(graph, grant)} That lets {them} add a secret or certificate to {which} and {signs_in}. "
+        f"{they_do} not need to own the application. "
+    )
+    evidence: dict[str, str] = {}
+    name = _role_name(graph, grant)
+    impact = f"{principal.name} -> credential on another application via {name}"
+    if reached:
+        evidence["reached_app_id"] = reached[0][0].id
+        evidence["also_grant_ids"] = ",".join(held.id for _, held in reached)
+        words = [f"{app.name} ({_access_name(graph, held)})" for app, held in reached[:3]]
+        summary += f"On this map, that reaches {_more(words, len(reached))}."
+        app, held = reached[0]
+        impact = f"{principal.name} -> credential on {app.name} -> {_access_name(graph, held)}"
+        foreign = [app.name for app, _ in reached[:3] if "elsewhere" in app.locks]
+        if foreign:
+            verb = "is" if len(foreign) == 1 else "are"
+            summary += (
+                f" {_join(foreign)} {verb} registered in another tenant, and the map cannot read whether the "
+                "publisher locked the credentials."
+            )
+    else:
+        summary += "No application on this map that it can change holds anything sensitive."
+    if apis:
+        evidence["reached_apis"] = ", ".join(api for api, _, _ in apis)
+        summary += (
+            f" It can also give {itself} an application permission on any API except Microsoft Graph, "
+            f"such as {_api_words(apis)}."
+        )
+        if not reached:
+            impact = f"{principal.name} -> {apis[0][1]} on {apis[0][0]} via {name}"
+    if not reached and not apis and not note:
+        evidence["watch_because"] = "no_mapped_application_access"
+    action, rollback = _writer_fix(
+        graph,
+        grant,
+        "If it only manages applications it creates, give it Application.ReadWrite.OwnedBy instead.",
+        "scope it to the applications it is for",
+    )
+    return _hit(
+        rule_id="permission_to_credentials",
+        scope="grant",
+        disposition=Disposition.APPROVE if reached or apis or note else Disposition.WATCH,
+        title=f"{_who(principal)} can sign in as other applications",
+        summary=summary + note,
+        action=action,
+        impact=impact,
+        rollback=rollback,
+        principal=principal,
+        grant=grant,
+        resource=graph.resource(grant.resource_id),
+        evidence=evidence,
+    )
+
+
+def _permission_to_app_roles(
+    graph: TrustGraph, grant: Grant, apis: list[tuple[str, str, Sensitivity]]
+) -> RuleHit:
+    """Rank a role that can assign application permissions but cannot add a credential."""
+
+    principal = graph.principal(grant.principal_id)
+    them, _, _ = _pronouns(principal)
+    target = (
+        "It can give one to itself."
+        if principal.kind in APPS
+        else "An application they own, or can sign in as, would do."
+    )
+    name = _role_name(graph, grant)
+    action, rollback = _writer_fix(
+        graph, grant, "Assign the application permissions it needs yourself.", "replace it with a narrower role"
+    )
+    return _hit(
+        rule_id="permission_to_app_roles",
+        scope="grant",
+        disposition=Disposition.APPROVE,
+        title=f"{_who(principal)} can hand out application permissions",
+        summary=(
+            f"{_held_text(graph, grant)} That lets {them} give an application an application permission on any API "
+            f"except Microsoft Graph, such as {_api_words(apis)}. {target}"
+            f"{_scope_note(graph, grant)}"
+        ),
+        action=action,
+        impact=f"{principal.name} -> {apis[0][1]} on {apis[0][0]} via {name}",
+        rollback=rollback,
+        principal=principal,
+        grant=grant,
+        resource=graph.resource(grant.resource_id),
+        evidence={"reached_apis": ", ".join(api for api, _, _ in apis)},
+    )
+
+
+def _permission_to_users(graph: TrustGraph, grant: Grant, reached: list[tuple[Principal, Grant, str]]) -> RuleHit:
+    """Rank a permission or role that can reset how other people sign in, or vouch for them."""
+
+    principal = graph.principal(grant.principal_id)
+    them, _, _ = _pronouns(principal)
+    powers, scope = opens(grant), role_scope(grant)
+    ways: list[str] = []
+    if powers & {"passwords", "all_passwords"}:
+        who = "any user" if "all_passwords" in powers else "users who hold no protected role"
+        if scope:
+            who += " in the part of the directory this role is scoped to"
+        what = "add a sign-in method for" if powers & {"methods"} else "reset the password of"
+        ways.append(f"{what} {who} and sign in as them")
+    if "federation" in powers:
+        ways.append("change which identity provider a domain trusts, and then sign in as the users in that domain")
+    summary = f"{_held_text(graph, grant)} That lets {them} {', or '.join(ways)}. "
+    if powers & {"methods", "federation"}:
+        summary += "MFA alone does not stop that. "
+    else:
+        summary += "The map does not read whether their sign-in also needs MFA. "
+    if "federation" in powers:
+        summary += "The map does not read which domain each user is in. "
+    note = _scope_note(graph, grant)
+    evidence: dict[str, str] = {}
+    name = _role_name(graph, grant)
+    impact = f"{principal.name} -> another user's sign-in via {name}"
+    leaves_out = "the people who hold access"
+    if reached:
+        evidence["reached_person_id"] = reached[0][0].id
+        evidence["reached_grant_id"] = reached[0][1].id
+        evidence["also_grant_ids"] = ",".join(dict.fromkeys(held.id for _, held, _ in reached))
+        words = [f"{person.name} ({_access_name(graph, held)}{how})" for person, held, how in reached[:3]]
+        summary += f"On this map, that reaches {_more(words, len(reached))}."
+        person, held, _ = reached[0]
+        impact = f"{principal.name} -> sign in as {person.name} -> {_access_name(graph, held)}"
+        leaves_out = person.name
+    else:
+        summary += "No one on this map that it can sign in as holds anything sensitive in Entra or Azure."
+        if not note:
+            evidence["watch_because"] = "no_mapped_user_access"
+    narrow = f"scope it to an administrative unit that leaves out {leaves_out}"
+    instead = (
+        "If it only resets certain users, assign it Helpdesk Administrator scoped to an administrative unit "
+        "that holds those users instead."
+    )
+    if "federation" in powers:
+        # A domain setting belongs to the tenant, so a narrower scope does not help.
+        narrow, instead = "remove it", "Change domain federation by hand when it is needed."
+    action, rollback = _writer_fix(graph, grant, instead, narrow)
+    return _hit(
+        rule_id="permission_to_users",
+        scope="grant",
+        disposition=Disposition.APPROVE if reached or note else Disposition.WATCH,
+        title=f"{_who(principal)} can sign in as other people",
+        summary=summary + note,
+        action=action,
+        impact=impact,
+        rollback=rollback,
+        principal=principal,
+        grant=grant,
+        resource=graph.resource(grant.resource_id),
+        evidence=evidence,
+    )
+
+
+def _permission_to_settings(graph: TrustGraph, grant: Grant, reached: list[tuple[Grant, Grant]]) -> RuleHit:
+    """Rank a permission or role that can switch off the approval or MFA the map relies on."""
+
+    principal = graph.principal(grant.principal_id)
+    them, _, they_do = _pronouns(principal)
+    powers = opens(grant)
+    what = {
+        "role_settings": "change the PIM settings of any Entra role",
+        "group_settings": "change the PIM settings of any group",
+        "access_policies": "change the Conditional Access policies behind an authentication context",
+    }
+    ways = [text for power, text in what.items() if power in powers]
+    summary = (
+        f"{_held_text(graph, grant)} That lets {them} {_join(ways)}, and so remove the approval or MFA that "
+        f"activation asks for. {they_do} not get the access that way. Whoever is eligible can then activate it "
+        "without that check. "
+    )
+    evidence: dict[str, str] = {}
+    name = _role_name(graph, grant)
+    impact = f"{principal.name} -> activation settings via {name}"
+    if reached:
+        evidence["reached_grant_id"] = reached[0][1].id
+        evidence["also_grant_ids"] = ",".join(held.id for held, _ in reached)
+        words = []
+        for held, behind in reached[:3]:
+            holder = graph.principal(held.principal_id).name
+            through = f" through {graph.resource(held.resource_id).name}" if is_step(held) else ""
+            words.append(f"{_access_name(graph, behind)}{through} for {holder}")
+        summary += f"On this map, those settings guard {_more(words, len(reached))}."
+        impact = f"{principal.name} -> activation settings -> {words[0]}"
+    else:
+        evidence["watch_because"] = "no_mapped_guarded_access"
+        summary += "No sensitive access on this map depends on those settings now."
+    action, rollback = _writer_fix(graph, grant, "Change those settings by hand when it is needed.", "remove it")
+    return _hit(
+        rule_id="permission_to_settings",
+        scope="grant",
+        disposition=Disposition.APPROVE if reached else Disposition.WATCH,
+        title=f"{_who(principal)} can weaken the settings that guard privileged access",
+        summary=summary,
+        action=action,
+        impact=impact,
+        rollback=rollback,
+        principal=principal,
+        grant=grant,
+        resource=graph.resource(grant.resource_id),
+        evidence=evidence,
+    )
+
+
+def _reached_groups(graph: TrustGraph, reached: list[Grant], evidence: dict[str, str]) -> str:
+    """Name what the groups hold, the most sensitive first, and record it."""
+
+    reached.sort(key=lambda item: (-reach(graph, item).weight, item.id))
+    evidence["reached_grant_id"] = reached[0].id
+    evidence["also_grant_ids"] = ",".join(item.id for item in reached)
+    words = [
+        f"{_access_name(graph, item)} through the group {graph.principal(item.principal_id).name}"
+        for item in reached[:3]
+    ]
+    return _more(words, len(reached))
+
+
+def _permission_to_packages(graph: TrustGraph, grant: Grant, reached: list[Grant]) -> RuleHit:
+    """Rank a permission that can hand out whatever an entitlement management catalog holds."""
+
+    principal = graph.principal(grant.principal_id)
+    summary = (
+        f"{_held_text(graph, grant)} That lets it give itself, another application, or any user whatever an "
+        f"entitlement management catalog holds. "
+    )
+    evidence: dict[str, str] = {}
+    impact = f"{principal.name} -> anything in an access package catalog via {grant.permission}"
+    if graph.catalog is None:
+        evidence["catalogs"] = "unread"
+        summary += (
+            "The map did not read the catalogs. A catalog can hold Entra roles, application permissions, "
+            "Azure roles, and groups."
+        )
+    elif not graph.catalog:
+        evidence["watch_because"] = "empty_catalogs"
+        summary += "The catalogs hold nothing now. A resource added later would be open to it."
+    else:
+        names = sorted(graph.catalog.values(), key=lambda name: (name not in PRIVILEGED_ROLES, name))
+        summary += f"The catalogs hold {_more(names[:3], len(names))}."
+        if reached:
+            summary += f" On this map, that reaches {_reached_groups(graph, reached, evidence)}."
+    return _hit(
+        rule_id="permission_to_packages",
+        scope="grant",
+        disposition=Disposition.WATCH if graph.catalog == {} else Disposition.APPROVE,
+        title="Application can hand out what access packages hold",
+        summary=summary,
+        action=(
+            f"Remove {grant.permission} from {principal.name}. If it only assigns certain packages, make it an "
+            f"access package assignment manager on their catalog instead."
+        ),
+        impact=impact,
+        rollback=f"Restore {grant.permission} for {principal.name}.",
+        principal=principal,
+        grant=grant,
+        resource=graph.resource(grant.resource_id),
+        evidence=evidence,
+    )
+
+
+def _permission_to_groups(graph: TrustGraph, grant: Grant, reached: list[Grant]) -> RuleHit:
+    principal = graph.principal(grant.principal_id)
+    them, itself, they_do = _pronouns(principal)
+    powers, scope = opens(grant), role_scope(grant)
+    kinds = {power.partition("_")[0] for power in powers if power.endswith("_members")}
+    if "pim_members" in powers:
+        which = "any group in PIM for Groups, including one that can hold an Entra role"
+    elif "role_groups" in powers:
+        which = "a group that can hold an Entra role"
+    else:
+        kind = {frozenset({"security"}): "security ", frozenset({"m365"}): "Microsoft 365 "}.get(frozenset(kinds), "")
+        which = f"any {kind}group that cannot hold an Entra role"
+    if scope:
+        which += " and is in the part of the directory this role is scoped to"
+    in_unit = scope.lower().startswith("/administrativeunits/")
+    protected = "Groups synced from on-premises" + ("" if in_unit else " or in a restricted management unit")
+    other = "a user it picks" if principal.kind in APPS else "another user"
+    note = _scope_note(graph, grant)
+    summary = (
+        f"{_held_text(graph, grant)} That lets {them} add {itself}, or {other}, to {which}. "
+        f"{they_do} not need to own the group. {protected} are protected. "
+    )
+    evidence: dict[str, str] = {}
+    name = _role_name(graph, grant)
+    impact = f"{principal.name} -> members of any unprotected group via {name}"
+    leaves_out = "the groups that hold access"
+    if reached:
+        summary += f"On this map, that reaches {_reached_groups(graph, reached, evidence)}."
+        first = graph.principal(reached[0].principal_id).name
+        leaves_out = first
+        impact = f"{principal.name} -> {first} -> {_access_name(graph, reached[0])}"
+    else:
+        if not note:
+            evidence["watch_because"] = "no_mapped_group_access"
+        summary += (
+            "No group on this map gives it anything sensitive. On a tenant, the map reads only the groups "
+            "that hold an Entra role or Azure access it found, so other groups can hold more."
+        )
+    action, rollback = _writer_fix(
+        graph, grant, _OWN_GROUPS, f"scope it to an administrative unit that leaves out {leaves_out}"
+    )
+    who = "Group members" if principal.kind == PrincipalKind.GROUP else _who(principal)
+    return _hit(
+        rule_id="permission_to_groups",
+        scope="grant",
+        disposition=Disposition.APPROVE if reached or note else Disposition.WATCH,
+        title=f"{who} can change who is in groups",
+        summary=summary + note,
+        action=action,
+        impact=impact,
+        rollback=rollback,
+        principal=principal,
+        grant=grant,
+        resource=graph.resource(grant.resource_id),
+        evidence=evidence,
+    )
+
+
+_UNNAMED = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def unnamed_permission(grant: Grant) -> bool:
+    """True when the map has only the id of an app permission, so it cannot tell what it allows.
+
+    An all-zero id is default access, which carries no permission.
+    """
+
+    return (
+        grant.mechanism == Mechanism.OAUTH_CONSENT
+        and _UNNAMED.fullmatch(grant.permission) is not None
+        and set(grant.permission) != {"0", "-"}
+    )
+
+
 def _standing_privileged_role(
-    principal: Principal, grant: Grant, resource: Resource
+    graph: TrustGraph, principal: Principal, grant: Grant, resource: Resource
 ) -> RuleHit | None:
     if resource.kind != ResourceKind.DIRECTORY_ROLE:
         return None
@@ -405,6 +1441,9 @@ def _standing_privileged_role(
     if not grant.standing:
         return None
     cold = is_cold(grant.last_used_days, grant.created_days_ago)
+    if not cold and joined_only_through_steps(graph, principal):
+        # Nobody holds the role until they get into the group, so each way in is judged instead.
+        return None
     if cold:
         disposition = Disposition.AUTO
         action = (
@@ -418,6 +1457,21 @@ def _standing_privileged_role(
             f"Convert {principal.name}'s standing {grant.permission} assignment "
             f"{grant.id} to just-in-time eligible access."
         )
+        apps = [
+            member.name
+            for member in (graph.principals.get(member_id) for member_id in principal.member_ids)
+            if member is not None and member.kind in CANNOT_ACTIVATE
+        ]
+        if principal.kind in CANNOT_ACTIVATE:
+            action = (
+                f"Replace {principal.name}'s standing {grant.permission} assignment {grant.id} with only "
+                f"the permissions it needs. An application cannot activate a role in PIM."
+            )
+        elif apps:
+            action += (
+                f" An application cannot activate a role in PIM, so first give {_join(apps)} "
+                f"only the permissions needed outside this group."
+            )
         evidence = {}
     return _hit(
         rule_id="standing_privileged_role",
@@ -449,6 +1503,10 @@ def _unguarded_activation(
         return None
     if grant.standing or not live_grant(graph, grant):
         return None
+    if principal.kind == PrincipalKind.GROUP and not has_active_person(graph, principal):
+        # Nobody is in the group yet. Each person who can get in is judged on the whole way.
+        if any(person.kind in PEOPLE for person, _ in ways_into(graph, principal.id)):
+            return None
     state = activation_state(graph, grant)
     title = {
         "unread": "Privileged role activation settings were not read",
@@ -474,6 +1532,214 @@ def _unguarded_activation(
         resource=resource,
         evidence=evidence,
     )
+
+
+def _group_path_to_role(
+    graph: TrustGraph, principal: Principal, grant: Grant, resource: Resource
+) -> list[RuleHit]:
+    """Rank each person who can get into a group that holds a privileged role, and each application in it."""
+
+    if resource.kind != ResourceKind.DIRECTORY_ROLE or not is_privileged(grant.permission):
+        return []
+    if principal.kind != PrincipalKind.GROUP:
+        return []
+    found: dict[str, list[Route]] = {}
+    for route in routes(graph, grant):
+        # A person who is an active member already holds the role, and the group's own finding covers that.
+        # Its advice is just-in-time access, which an application cannot use, so an application is ranked here.
+        joins = route.steps and route.person.id not in principal.member_ids
+        if (joins or route.person.kind in APPS) and live_route(graph, grant, route):
+            found.setdefault(route.person.id, []).append(route)
+    hits: list[RuleHit] = []
+    for ways in found.values():
+        route = ways[0]
+        person = route.person
+        evidence = {"person_id": person.id, "group_id": principal.id}
+        _add_route_evidence(graph, evidence, grant, route)
+        _add_other_ways(evidence, [(grant, way) for way in ways[1:]])
+        pim = activation_sentence(graph, grant, route.activates) if grant.pim else ""
+        title = f"{_who(person)} can get into a group that holds a privileged role"
+        if not route.steps:
+            title = "Application holds a privileged role through a group"
+            action = f"Remove {person.name} from {principal.name}, and give it only the permissions it needs."
+            if person.kind in CANNOT_ACTIVATE:
+                action += " An application cannot activate a role in PIM."
+            rollback = f"Add {person.name} back to {principal.name}."
+            evidence["fix_member_id"] = person.id
+        elif grant.pim and route.app_writer is None:
+            fix, also = _activation_fix(graph, grant, "", person)
+            action = f"{fix}, or remove {person.name}'s access to {principal.name}.{also}"
+            rollback = f"Restore the earlier PIM activation settings for {grant.permission}."
+        else:
+            action, rollback, step = _step_fix(graph, route)
+            evidence["fix_grant_ids"] = step.id
+        hits.append(
+            _hit(
+                rule_id="group_path_to_role",
+                scope="grant",
+                disposition=Disposition.APPROVE,
+                title=title,
+                summary=f"{_way_text(graph, route)}{_group_holds(principal, grant, '')}{pim}".strip(),
+                action=action,
+                impact=f"{person.name} -> {principal.name} -> {resource.name} via {grant.permission}",
+                rollback=rollback,
+                principal=person,
+                grant=grant,
+                resource=resource,
+                evidence=evidence,
+            )
+        )
+    return hits
+
+
+def _role_group_unread(
+    graph: TrustGraph, principal: Principal, grant: Grant, resource: Resource
+) -> RuleHit | None:
+    """Keep a group's privileged role visible when the map did not read everyone who can get in."""
+
+    if resource.kind != ResourceKind.DIRECTORY_ROLE or not (is_privileged(grant.permission) or opens(grant)):
+        return None
+    missing = group_unread(graph, grant)
+    if not missing:
+        return None
+    return _hit(
+        rule_id="role_group_unread",
+        scope="grant",
+        disposition=Disposition.APPROVE,
+        title="Not everyone who can get into a privileged group was read",
+        summary=(
+            f"{_group_holds(principal, grant, '')}The map did not read {_join(list(missing))}, "
+            f"so it cannot show everyone who can get {grant.permission}."
+        ),
+        action=f"Read {_join(list(missing))} before treating {grant.permission} on {principal.name} as clear.",
+        impact=_grant_impact(principal, grant, resource),
+        rollback="The finding stays until a later map reads who can get into the group.",
+        principal=principal,
+        grant=grant,
+        resource=resource,
+        evidence={"group_id": principal.id, "unread": "group_access_unread"},
+    )
+
+
+def group_unread(graph: TrustGraph, grant: Grant) -> tuple[str, ...]:
+    """What was not read about who can use a grant that a group holds.
+
+    Approval or MFA in PIM holds for everyone, so it settles the question. An
+    authentication context depends on the person, so it does not.
+    """
+
+    holder = graph.principals.get(grant.principal_id)
+    if holder is None or holder.kind != PrincipalKind.GROUP:
+        return ()
+    if not grant.standing and (not grant.pim or guards_everyone(grant)):
+        return ()
+    return unread_ways(graph, holder.id)
+
+
+def live_route(graph: TrustGraph, grant: Grant, route: Route) -> bool:
+    """True when nothing on the way asks this person for approval, MFA, or an equal control."""
+
+    return all(live_grant(graph, item, route.activates) for item in (*route.steps, grant))
+
+
+def _steps_text(graph: TrustGraph, route: Route) -> str:
+    """Each step the person takes to get into the group, and what PIM asks for on the way."""
+
+    person = route.person
+    parts: list[str] = []
+    inside = ""
+    for step in route.steps:
+        holder = graph.principal(step.principal_id)
+        group = graph.principal(step_group(step)).name
+        if holder.kind == PrincipalKind.GROUP:
+            if not inside:
+                parts.append(f"{person.name} is a member of {holder.name}.")
+            elif inside != holder.id:
+                parts.append(f"{graph.principal(inside).name} is inside {holder.name}.")
+        until = f" until {step.ends}" if step.pim == "activated" and step.ends else ""
+        if is_writer(step):
+            them = _pronouns(holder)[0]
+            parts.append(f"{holder.name} {_has_role(graph, step)}, which lets {them} change who is in {group}.")
+        elif step.permission == OWNER:
+            verb = {"eligible": "is eligible in PIM to own", "activated": "has activated ownership of"}
+            parts.append(f"{holder.name} {verb.get(step.pim, 'owns')} {group}{until}, and an owner can add members.")
+        else:
+            verb = {"activated": "has activated membership of"}
+            parts.append(f"{holder.name} {verb.get(step.pim, 'is eligible in PIM to join')} {group}{until}.")
+        if step.pim:
+            parts.append(activation_sentence(graph, step, route.activates).strip())
+        inside = step_group(step)
+    if inside and route.group is not None and inside != route.group.id:
+        parts.append(f"{graph.principal(inside).name} is inside {route.group.name}.")
+    return " ".join(parts) + " " if parts else ""
+
+
+def _way_text(graph: TrustGraph, route: Route) -> str:
+    """How someone is in a group, or gets into it."""
+
+    if route.group is None:
+        return ""
+    return _steps_text(graph, route) or f"{route.person.name} is a member of {route.group.name}. "
+
+
+def _group_holds(group: Principal, grant: Grant, where: str) -> str:
+    if grant.pim == "eligible":
+        return f"The group {group.name} is eligible in PIM for {grant.permission}{where}. "
+    if grant.pim == "activated":
+        until = f" until {grant.ends}" if grant.ends else ""
+        return f"The group {group.name} has {grant.permission}{where}, activated in PIM{until}. "
+    return f"The group {group.name} has standing {grant.permission}{where}. "
+
+
+def _step_fix(graph: TrustGraph, route: Route) -> tuple[str, str, Grant]:
+    """The change on the group that closes the route: a PIM setting when there is one, or an owner to remove."""
+
+    person = route.person
+    step = route.app_writer or next((item for item in route.steps if item.pim), None) or route.steps[0]
+    group = graph.principal(step_group(step)).name
+    if is_writer(step):
+        action, rollback = _writer_fix(
+            graph, step, _OWN_GROUPS, f"scope it to an administrative unit that leaves out {group}"
+        )
+        return action, rollback, step
+    if not step.pim:
+        return (
+            f"Remove {person.name} as an owner of {group}. Entra keeps at least one owner on a group, "
+            f"so add another first if {person.name} is the last.",
+            f"Restore {person.name} as an owner of {group}.",
+            step,
+        )
+    holder = graph.principal(step.principal_id)
+    whose = holder.name if holder.kind != PrincipalKind.GROUP else f"the group {holder.name}"
+    fix, also = _activation_fix(graph, step, "", person)
+    what = "eligibility" if step.pim == "eligible" else "access"
+    return (
+        f"{fix}, or remove {whose}'s {what} there.{also}",
+        f"Restore the earlier PIM activation settings for {_access_words(graph, step)}.",
+        step,
+    )
+
+
+def _add_route_evidence(graph: TrustGraph, evidence: dict[str, str], grant: Grant, route: Route) -> None:
+    """Record the PIM grant that decides the route, and every step on it."""
+
+    if route.steps:
+        evidence["group_step_ids"] = ",".join(step.id for step in route.steps)
+    held = grant if grant.pim else next((step for step in route.steps if step.pim), None)
+    if held is None:
+        return
+    evidence["pim"] = held.pim
+    evidence["activation"] = activation_state(graph, held, route.activates)
+    if held.activation_context:
+        evidence["authentication_context"] = held.activation_context
+
+
+def _add_other_ways(evidence: dict[str, str], ways: list[tuple[Grant, Route]]) -> None:
+    """Name the grants on the person's other live ways to the same access, so none is listed as clear."""
+
+    ids = dict.fromkeys(item.id for grant, route in ways for item in (grant, *route.steps))
+    if ids:
+        evidence["also_grant_ids"] = ",".join(ids)
 
 
 def _expired_exception(principal: Principal, grant: Grant, resource: Resource) -> RuleHit | None:
@@ -665,14 +1931,11 @@ def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> list[R
     if grant is None:
         return []
     resource = graph.resource(grant.resource_id)
-    capable = (
-        is_broad(grant.permission)
-        or is_privileged(grant.permission)
-        or resource.sensitivity in SENSITIVE
-    )
+    capable = _capable(grant, resource)
     disposition = Disposition.APPROVE if capable else Disposition.WATCH
     hits: list[RuleHit] = []
-    for owner_id in graph_owners(principal):
+    instance_locked = bool({"credentials", "agent"} & set(principal.locks))
+    for owner_id in credential_owners(principal):
         owner = graph.principals.get(owner_id)
         if owner is None:
             continue
@@ -694,6 +1957,19 @@ def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> list[R
             "owned_name": principal.name,
             "credential_grant_id": grant.id,
         }
+        thing = principal.name
+        if owner_id in principal.registration_owner_ids:
+            evidence["registration_id"] = principal.registration_id
+            evidence["owner_of"] = "both"
+            if instance_locked or owner_id not in _instance_owners(principal):
+                evidence["owner_of"] = "registration"
+                kind = "agent identity blueprint" if "agent" in principal.locks else "app registration"
+                thing = f"the {kind} of {principal.name}"
+        holds = "holds"
+        if grant.principal_id != principal.id:
+            evidence["group_id"] = grant.principal_id
+            if principal.id not in graph.principal(grant.principal_id).member_ids:
+                holds = "can reach"
         if not capable:
             evidence["watch_because"] = "narrow_owned_access"
         hits.append(
@@ -703,9 +1979,9 @@ def _owner_can_add_credential(graph: TrustGraph, principal: Principal) -> list[R
                 disposition=disposition,
                 title="Owner can add a credential and sign in as the app",
                 summary=(
-                    f"{owner.name} owns {principal.name}. An owner can add a secret or certificate "
-                    f"and authenticate as {principal.name}, which holds {grant.permission} on "
-                    f"{resource.name}. That path does not require a directory role to be active."
+                    f"{owner.name} owns {thing}. An owner can add a secret or certificate "
+                    f"and authenticate as {principal.name}, which {holds} {grant.permission} on "
+                    f"{resource.name}{_through(graph, principal, grant)}. That path does not require a directory role to be active."
                 ),
                 action=action,
                 impact=(
@@ -730,51 +2006,44 @@ def _managed_identity_use(graph: TrustGraph, identity: Principal) -> list[RuleHi
     hosts = [graph.resources[host_id] for host_id in graph_hosts(identity) if host_id in graph.resources]
     if not hosts:
         return []
-    data_grant = credential_grant(graph, identity)
-    if data_grant is None:
+    if credential_grant(graph, identity) is None:
         return []
-    data_resource = graph.resource(data_grant.resource_id)
-    capable = (
-        is_broad(data_grant.permission)
-        or is_privileged(data_grant.permission)
-        or data_resource.sensitivity in SENSITIVE
-    )
-    disposition = Disposition.APPROVE if capable else Disposition.WATCH
-    hits: list[RuleHit] = []
-    seen: set[str] = set()
+    found: dict[str, list[tuple[Resource, Grant, Route, str, Grant]]] = {}
     for host in hosts:
         for grant in graph.grants.values():
             if not graph.reaches(grant, host.id):
                 continue
-            for person, group in _people_holding(graph, grant):
-                if person.id in seen or not live_grant(graph, grant, person.id):
+            data_grant = credential_grant(graph, identity, (grant,))
+            if data_grant is None:
+                continue
+            for route in routes(graph, grant):
+                if route.person.id == identity.id or not live_route(graph, grant, route):
                     continue
-                how = access_for(graph, grant, host.id, person.id)
-                if not how:
-                    continue
-                seen.add(person.id)
-                hits.append(
-                    _use_hit(graph, identity, host, grant, person, group, how, data_grant, data_resource, capable, disposition)
-                )
+                how = access_for(graph, grant, host.id, route.person.id, route.joined)
+                if how:
+                    found.setdefault(route.person.id, []).append((host, grant, route, how, data_grant))
+    hits: list[RuleHit] = []
+    for ways in found.values():
+        ways.sort(key=lambda way: len(way[2].steps))
+        hit = _use_hit(graph, identity, *ways[0])
+        _add_other_ways(hit.evidence, [(way[1], way[2]) for way in ways[1:]])
+        hits.append(hit)
     return hits
 
 
-def _people_holding(graph: TrustGraph, grant: Grant) -> list[tuple[Principal, Principal | None]]:
-    """The people a grant reaches: its holder, or every member of a group whose members were read."""
+def _already_holds(graph: TrustGraph, data_grant: Grant, grant: Grant) -> bool:
+    """True when the grant already gives what the identity's grant gives."""
 
-    holder = graph.principals.get(grant.principal_id)
-    if holder is None:
-        return []
-    if holder.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
-        return [(holder, None)]
-    if holder.kind != PrincipalKind.GROUP or not holder.members_read:
-        return []
-    people = []
-    for member_id in holder.member_ids:
-        member = graph.principals.get(member_id)
-        if member is not None and member.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
-            people.append((member, holder))
-    return people
+    return data_grant.permission == grant.permission and graph.reaches(grant, data_grant.resource_id)
+
+
+def _capable(grant: Grant, resource: Resource) -> bool:
+    return (
+        is_broad(grant.permission)
+        or is_privileged(grant.permission)
+        or resource.sensitivity in SENSITIVE
+        or bool(opens(grant))
+    )
 
 
 def _use_hit(
@@ -782,14 +2051,14 @@ def _use_hit(
     identity: Principal,
     host: Resource,
     grant: Grant,
-    person: Principal,
-    group: Principal | None,
+    route: Route,
     how: str,
     data_grant: Grant,
-    data_resource: Resource,
-    capable: bool,
-    disposition: Disposition,
 ) -> RuleHit:
+    data_resource = graph.resource(data_grant.resource_id)
+    capable = _capable(data_grant, data_resource)
+    disposition = Disposition.APPROVE if capable else Disposition.WATCH
+    person, group = route.person, route.group
     assigned = graph.resource(grant.resource_id)
     evidence = {
         "person_id": person.id,
@@ -809,24 +2078,27 @@ def _use_hit(
         evidence["via"] = how
     if grant.condition:
         evidence["condition"] = "unevaluated"
-    if grant.pim:
-        evidence["pim"] = grant.pim
-        evidence["activation"] = activation_state(graph, grant, person.id)
-        if grant.activation_context:
-            evidence["authentication_context"] = grant.activation_context
+    _add_route_evidence(graph, evidence, grant, route)
     if not capable:
         evidence["watch_because"] = "narrow_managed_identity_access"
     where = host.name if assigned.id == host.id else f"{assigned.name}, which reaches {host.name}"
     through = "" if group is None else f" through the group {group.name}"
     holder = person.name if group is None else f"the group {group.name}"
-    if grant.pim == "eligible":
+    if group is not None and route.steps:
+        holds = _steps_text(graph, route) + _group_holds(group, grant, f" on {where}")
+    elif grant.pim == "eligible":
         holds = f"{person.name} is eligible in PIM for {grant.permission} on {where}{through}. "
     elif grant.pim == "activated":
         until = f" until {grant.ends}" if grant.ends else ""
         holds = f"{person.name} has {grant.permission} on {where}{through}, activated in PIM{until}. "
     else:
         holds = f"{person.name} has standing {grant.permission} on {where}{through}. "
-    pim = activation_sentence(graph, grant, person.id) if grant.pim else ""
+    pim = activation_sentence(graph, grant, route.activates) if grant.pim else ""
+    itself = "itself" if person.kind in APPS else "themselves"
+    actor = person.name
+    if route.app_writer is not None:
+        # The application can add a user, so the access goes to whoever it picks.
+        actor, itself = "whoever it adds", "themselves"
     if how == "login":
         lets = (
             f"That role can sign in to {host.name}, and code there can request a token "
@@ -834,17 +2106,23 @@ def _use_hit(
         )
     elif how == "assign_roles":
         lets = (
-            f"That role can write role assignments, so {person.name} can give themselves "
+            f"That role can write role assignments, so {actor} can give {itself} "
             f"a role that runs {host.name} and use {identity.name}, a managed identity. "
         )
     else:
-        lets = f"That lets {person.name} use {identity.name}, a managed identity. "
+        lets = f"That lets {actor} use {identity.name}, a managed identity. "
+    data_through = _through(graph, identity, data_grant)
     condition = "The assignment has a condition. The map did not evaluate it. " if grant.condition else ""
-    if grant.pim:
+    if grant.pim and route.app_writer is None:
         fix, also = _activation_fix(graph, grant, f" on {assigned.name}", person)
         leave = f"{person.name}'s eligibility" if group is None else f"{person.name} from {group.name}"
+        if route.steps:
+            leave = f"{person.name}'s access to {group.name}"
         action = f"{fix}, or remove {leave}.{also}"
         rollback = f"Restore the earlier PIM activation settings for {grant.permission} on {assigned.name}."
+    elif route.steps:
+        action, rollback, step = _step_fix(graph, route)
+        evidence["fix_grant_ids"] = step.id
     else:
         action = (
             f"Remove {person.name}'s standing {grant.permission} on {assigned.name}, "
@@ -860,11 +2138,11 @@ def _use_hit(
         rule_id="managed_identity_use",
         scope="principal",
         disposition=disposition,
-        title="Person can use a managed identity through its Azure resource",
+        title=f"{_who(person)} can use a managed identity through its Azure resource",
         summary=(
             f"{holds}{pim}{lets}{condition}"
             f"Azure manages the identity's credentials, and an owner cannot add a secret to it. "
-            f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
+            f"{identity.name} holds {data_grant.permission} on {data_resource.name}{data_through}."
         ),
         action=action,
         impact=(
@@ -897,29 +2175,26 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
         return []
     if not identity.rbac_read or not graph_hosts(identity):
         return []
-    data_grant = credential_grant(graph, identity)
-    if data_grant is None:
+    if credential_grant(graph, identity) is None:
         return []
-    data_resource = graph.resource(data_grant.resource_id)
     identity_resource = identity.identity_resource_id
-    capable = (
-        is_broad(data_grant.permission)
-        or is_privileged(data_grant.permission)
-        or data_resource.sensitivity in SENSITIVE
-    )
-    disposition = Disposition.APPROVE if capable else Disposition.WATCH
     current_hosts = set(graph_hosts(identity))
     hits: list[RuleHit] = []
-    people = [
-        principal
-        for principal in graph.principals.values()
-        if principal.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST}
-    ]
-    for person in people:
-        assign_grant = _assign_grant(graph, person.id, identity_resource)
-        run_grant, run_host = _run_grant_elsewhere(graph, person.id, current_hosts)
-        if assign_grant is None or run_grant is None or run_host is None:
+    for held in _azure_ways(graph).values():
+        assign = _assign_way(graph, held, identity_resource)
+        run = _run_way_elsewhere(graph, held, current_hosts)
+        if assign is None or run is None:
             continue
+        assign_grant, assign_route = assign
+        run_grant, run_route = run
+        run_host = graph.resource(run_grant.resource_id)
+        person = assign_route.person
+        data_grant = credential_grant(graph, identity, (assign_grant, run_grant))
+        if person.id == identity.id or data_grant is None:
+            continue
+        data_resource = graph.resource(data_grant.resource_id)
+        capable = _capable(data_grant, data_resource)
+        disposition = Disposition.APPROVE if capable else Disposition.WATCH
         evidence = {
             "person_id": person.id,
             "identity_id": identity.id,
@@ -932,40 +2207,72 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
         }
         if not capable:
             evidence["watch_because"] = "narrow_managed_identity_access"
+        legs = [leg for leg in (assign, run) if leg[1].group is not None]
+        steps = tuple(dict.fromkeys(step.id for _, route in legs for step in route.steps))
+        if steps:
+            evidence["group_step_ids"] = ",".join(steps)
+        evidence["also_grant_ids"] = run_grant.id
         pim_grants = [grant for grant in (assign_grant, run_grant) if grant.pim]
+        activates = next((leg[1].activates for leg in (assign, run) if leg[0].pim), person.id)
         if pim_grants:
             evidence["pim"] = pim_grants[0].pim
-            evidence["activation"] = activation_state(graph, pim_grants[0], person.id)
+            evidence["activation"] = activation_state(graph, pim_grants[0], activates)
             if pim_grants[0].activation_context:
                 evidence["authentication_context"] = pim_grants[0].activation_context
+        action = (
+            f"Remove {person.name}'s standing ability to assign {identity.name}, "
+            f"or remove standing {run_grant.permission} on {run_host.name}."
+        )
+        rollback = (
+            f"Restore {person.name}'s assignment rights on {identity.name} and "
+            f"standing {run_grant.permission} on {run_host.name}."
+        )
+        written = next((leg for leg in legs if leg[1].app_writer is not None), None)
+        stepped = written or next((leg for leg in legs if leg[1].steps), None)
+        if pim_grants and written is None:
+            action = (
+                f"Require approval in PIM to activate the roles that let {person.name} assign "
+                f"{identity.name} and run {run_host.name}, or remove one of them."
+            )
+        elif stepped is not None:
+            action, rollback, step = _step_fix(graph, stepped[1])
+            evidence["fix_grant_ids"] = step.id
+            _add_route_evidence(graph, evidence, *stepped)
+            evidence["group_step_ids"] = ",".join(steps)
+        elif legs:
+            grant, route = legs[0]
+            where = graph.resource(grant.resource_id).name
+            action = (
+                f"Remove {person.name} from {route.group.name}, "
+                f"or remove the group's standing {grant.permission} on {where}."
+            )
+            rollback = f"Restore standing {grant.permission} on {where} for the group {route.group.name}."
+            evidence["fix_grant_ids"] = grant.id
         hits.append(
             _hit(
                 rule_id="managed_identity_attach",
                 scope="principal",
                 disposition=disposition,
-                title="Person can attach a user-assigned identity where they can run code",
+                title=(
+                    "Application can attach a user-assigned identity where it can run code"
+                    if person.kind in APPS
+                    else "Person can attach a user-assigned identity where they can run code"
+                ),
                 summary=(
-                    f"{person.name} can assign {identity.name} and has {_held(run_grant)} "
+                    "".join(_leg_text(graph, grant, route) for grant, route in dict.fromkeys(legs))
+                    + f"{person.name} can assign {identity.name} and has {_held(run_grant)} "
                     f"on {run_host.name}. "
-                    + (activation_sentence(graph, pim_grants[0], person.id) if pim_grants else "")
+                    + (activation_sentence(graph, pim_grants[0], activates) if pim_grants else "")
                     + f"A user-assigned identity can be attached to another resource. "
-                    f"{identity.name} holds {data_grant.permission} on {data_resource.name}."
+                    f"{identity.name} holds {data_grant.permission} on {data_resource.name}"
+                    f"{_through(graph, identity, data_grant)}."
                 ),
-                action=(
-                    f"Remove {person.name}'s standing ability to assign {identity.name}, "
-                    f"or remove standing {run_grant.permission} on {run_host.name}."
-                    if not pim_grants
-                    else f"Require approval in PIM to activate the roles that let {person.name} assign "
-                    f"{identity.name} and run {run_host.name}, or remove one of them."
-                ),
+                action=action,
                 impact=(
                     f"{person.name} -> attach {identity.name} on {run_host.name} -> {data_resource.name} "
                     f"({data_resource.sensitivity.value}) via {data_grant.permission}"
                 ),
-                rollback=(
-                    f"Restore {person.name}'s assignment rights on {identity.name} and "
-                    f"standing {run_grant.permission} on {run_host.name}."
-                ),
+                rollback=rollback,
                 principal=person,
                 grant=assign_grant,
                 resource=data_resource,
@@ -981,28 +2288,49 @@ def _held(grant: Grant) -> str:
     return f"standing {grant.permission}"
 
 
-def _assign_grant(graph: TrustGraph, person_id: str, identity_resource: str | None) -> Grant | None:
+def _leg_text(graph: TrustGraph, grant: Grant, route: Route) -> str:
+    """How the person holds one Azure role through a group."""
+
+    if route.group is None:
+        return ""
+    return _way_text(graph, route) + _group_holds(route.group, grant, f" on {graph.resource(grant.resource_id).name}")
+
+
+def _azure_ways(graph: TrustGraph) -> dict[str, list[tuple[Grant, Route]]]:
+    """The live Azure roles each person can use, held directly first."""
+
+    found: dict[str, list[tuple[Grant, Route]]] = {}
     for grant in graph.grants.values():
-        if grant.principal_id != person_id or not live_grant(graph, grant):
+        if is_step(grant) or not (can_assign_identity(grant) or azure_access(grant, grant.resource_id)):
             continue
+        for route in routes(graph, grant):
+            if live_route(graph, grant, route):
+                found.setdefault(route.person.id, []).append((grant, route))
+    for ways in found.values():
+        ways.sort(key=lambda way: (len(way[1].steps), way[1].group is not None))
+    return found
+
+
+def _assign_way(
+    graph: TrustGraph, held: list[tuple[Grant, Route]], identity_resource: str | None
+) -> tuple[Grant, Route] | None:
+    for grant, route in held:
         if not can_assign_identity(grant):
             continue
         if identity_resource and (
             grant.resource_id == identity_resource or graph.reaches(grant, identity_resource)
         ):
-            return grant
+            return grant, route
         if identity_resource is None:
-            return grant
+            return grant, route
     return None
 
 
-def _run_grant_elsewhere(
-    graph: TrustGraph, person_id: str, current_hosts: set[str]
-) -> tuple[Grant | None, Resource | None]:
-    for grant in graph.grants.values():
-        if grant.principal_id != person_id or not live_grant(graph, grant):
-            continue
-        if access_for(graph, grant, grant.resource_id, person_id) not in {"run", "login"}:
+def _run_way_elsewhere(
+    graph: TrustGraph, held: list[tuple[Grant, Route]], current_hosts: set[str]
+) -> tuple[Grant, Route] | None:
+    for grant, route in held:
+        if access_for(graph, grant, grant.resource_id, route.person.id, route.joined) not in {"run", "login"}:
             continue
         resource = graph.resources.get(grant.resource_id)
         if resource is None:
@@ -1016,8 +2344,8 @@ def _run_grant_elsewhere(
             # is the use path. Attach is the path onto a different resource.
             if resource.id in current_hosts or any(graph.covers(grant.resource_id, host_id) for host_id in current_hosts):
                 continue
-        return grant, resource
-    return None, None
+        return grant, route
+    return None
 
 
 RUN_ROLES = frozenset(
@@ -1128,13 +2456,15 @@ def azure_access(
     return ""
 
 
-def access_for(graph: TrustGraph, grant: Grant, resource_id: str, principal_id: str) -> str:
+def access_for(
+    graph: TrustGraph, grant: Grant, resource_id: str, principal_id: str, joined: set[str] | frozenset[str] = frozenset()
+) -> str:
     """azure_access, after the deny assignments on the resource for this principal and its groups."""
 
     return azure_access(
         grant,
         resource_id,
-        lambda operation, data: graph.denied(resource_id, principal_id, operation, data),
+        lambda operation, data: graph.denied(resource_id, principal_id, operation, data, joined),
     )
 
 
@@ -1221,11 +2551,24 @@ def _context_detail(grant: Grant, check: ContextCheck) -> str:
     return check.detail
 
 
+def _access_words(graph: TrustGraph, grant: Grant, where: str = "") -> str:
+    """What a grant gives, as the thing a person activates."""
+
+    if not is_step(grant):
+        return f"{grant.permission}{where}"
+    kind = "ownership" if grant.permission == OWNER else "membership"
+    return f"{kind} of {graph.resource(grant.resource_id).name}"
+
+
+def _setting_name(graph: TrustGraph, grant: Grant) -> str:
+    return _access_words(graph, grant) if is_step(grant) else "this role"
+
+
 def activation_phrase(graph: TrustGraph, grant: Grant) -> str:
     """How PIM activation is controlled for the grant, as a phrase."""
 
     if not grant.activation_read:
-        return "PIM activation settings for this role were not read"
+        return f"PIM activation settings for {_setting_name(graph, grant)} were not read"
     words = _control_words(grant)
     if not words:
         return "activation requires nothing"
@@ -1245,7 +2588,7 @@ def activation_sentence(graph: TrustGraph, grant: Grant, principal_id: str = "")
 
     if not grant.activation_read:
         return (
-            "PIM activation settings for this role were not read, so the map cannot show "
+            f"PIM activation settings for {_setting_name(graph, grant)} were not read, so the map cannot show "
             "that activation needs approval or MFA. "
         )
     others = _control_words(grant, "authentication_context", "justification", "ticket")
@@ -1270,11 +2613,12 @@ def activation_sentence(graph: TrustGraph, grant: Grant, principal_id: str = "")
 def _activation_fix(graph: TrustGraph, grant: Grant, where: str, principal: Principal) -> tuple[str, str]:
     """The PIM setting to change, and the Conditional Access change that would also close the path."""
 
+    what = _access_words(graph, grant, where)
     if _context(graph, grant, principal.id) is None:
-        return f"Require approval or MFA to activate {grant.permission}{where} in PIM", ""
+        return f"Require approval or MFA to activate {what} in PIM", ""
     label = grant.activation_context or "its authentication context"
     return (
-        f"Require approval to activate {grant.permission}{where} in PIM",
+        f"Require approval to activate {what} in PIM",
         f" An enabled Conditional Access policy that targets {label}, applies to {principal.name}, "
         f"and asks for MFA also closes it.",
     )
@@ -1332,6 +2676,24 @@ def map_read_gaps(graph: TrustGraph) -> list[str]:
         for host in hosts:
             for item in host.unread:
                 notes.append(f"{principal.name}: {item} on {host.name} were not read.")
+    for grant in graph.grants.values():
+        holder = graph.principals.get(grant.principal_id)
+        if holder is not None and holder.members_read and not is_step(grant):
+            missing = _join(list(group_unread(graph, grant)))
+            if missing:
+                notes.append(f"{holder.name}: {missing} were not read.")
+    notes.extend(
+        f"{app.name}: {item} were not read."
+        for app in graph.principals.values()
+        if app.kind == PrincipalKind.SERVICE_PRINCIPAL
+        for item in app.access_unread
+    )
+    unnamed = {grant.resource_id for grant in graph.grants.values() if unnamed_permission(grant)}
+    notes.extend(
+        f"Some permission names on {graph.resource(item).name} were not read, "
+        f"so the map cannot tell what those permissions allow."
+        for item in sorted(unnamed)
+    )
     notes.extend(f"{item} were not read." for item in graph.unread)
     if graph.access_policies is None:
         labels = sorted({grant.activation_context for grant in graph.grants.values() if grant.activation_context})
@@ -1477,9 +2839,8 @@ def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> li
     hits: list[RuleHit] = []
     for grant in graph.grants.values():
         holder = graph.principals.get(grant.principal_id)
-        if holder is None or holder.kind != PrincipalKind.GROUP or holder.members_read:
-            continue
-        if not live_grant(graph, grant):
+        missing = group_unread(graph, grant)
+        if holder is None or not missing:
             continue
         host = next(
             (
@@ -1506,27 +2867,43 @@ def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> li
             evidence["watch_because"] = "group_membership_unchecked"
         else:
             evidence["unread"] = "group_membership_unchecked"
+        title = "Azure access is assigned to a group, and membership was not checked"
+        summary = (
+            f"{grant.permission} on {assigned.name} is assigned to a group. "
+            f"Membership was not checked. That assignment can reach {host.name}, "
+            f"which runs {identity.name}. {identity.name} holds {data_grant.permission} on "
+            f"{data_resource.name}. The assignment exists. Who benefits from it is not known yet."
+        )
+        action = (
+            f"Read the members of the group that holds {grant.permission} on {assigned.name}, "
+            f"before treating {identity.name} as clear."
+        )
+        if holder.members_read:
+            for key in ("watch_because", "unread"):
+                if key in evidence:
+                    evidence[key] = "group_access_unread"
+            evidence["membership"] = "read"
+            title = "Azure access is assigned to a group, and not everyone who can get in was read"
+            summary = (
+                f"{_group_holds(holder, grant, f' on {assigned.name}')}The map did not read "
+                f"{_join(list(missing))}, so it cannot show everyone who can use that role. "
+                f"It can reach {host.name}, which runs {identity.name}. {identity.name} holds "
+                f"{data_grant.permission} on {data_resource.name}."
+            )
+            action = f"Read {_join(list(missing))} before treating {identity.name} as clear."
         hits.append(
             _hit(
                 rule_id="managed_identity_group_unread",
                 scope="grant",
                 disposition=disposition,
-                title="Azure access is assigned to a group, and membership was not checked",
-                summary=(
-                    f"{grant.permission} on {assigned.name} is assigned to a group. "
-                    f"Membership was not checked. That assignment can reach {host.name}, "
-                    f"which runs {identity.name}. {identity.name} holds {data_grant.permission} on "
-                    f"{data_resource.name}. The assignment exists. Who benefits from it is not known yet."
-                ),
-                action=(
-                    f"Read the members of the group that holds {grant.permission} on {assigned.name}, "
-                    f"before treating {identity.name} as clear."
-                ),
+                title=title,
+                summary=summary,
+                action=action,
                 impact=(
                     f"group {holder.id} -> {host.name} -> {identity.name} -> {data_resource.name} "
                     f"({data_resource.sensitivity.value}) via {data_grant.permission}"
                 ),
-                rollback="The finding stays until a later map reads the group membership.",
+                rollback="The finding stays until a later map reads who can get into the group.",
                 principal=holder,
                 grant=grant,
                 resource=data_resource,
@@ -1539,10 +2916,13 @@ def _managed_identity_group_unread(graph: TrustGraph, identity: Principal) -> li
 def host_read_failed(graph: TrustGraph, grant: Grant) -> bool:
     """True when a managed identity holds the grant and a read on a resource that runs it failed."""
 
-    holder = graph.principals.get(grant.principal_id)
-    if holder is None or holder.kind != PrincipalKind.WORKLOAD:
-        return False
-    return any(graph.resources[host].unread for host in graph_hosts(holder) if host in graph.resources)
+    return any(
+        graph.resources[host].unread
+        for route in routes(graph, grant)
+        if route.person.kind == PrincipalKind.WORKLOAD
+        for host in graph_hosts(route.person)
+        if host in graph.resources
+    )
 
 
 def unread_host_hides_run_grant(graph: TrustGraph, grant: Grant) -> bool:
@@ -1552,10 +2932,9 @@ def unread_host_hides_run_grant(graph: TrustGraph, grant: Grant) -> bool:
     Contributor grant can still be the path even though the link is missing.
     """
 
-    if not live_grant(graph, grant) or not azure_access(grant, grant.resource_id):
+    if is_step(grant) or not azure_access(grant, grant.resource_id):
         return False
-    person = graph.principals.get(grant.principal_id)
-    if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
+    if not any(live_route(graph, grant, route) for route in routes(graph, grant)):
         return False
     for principal in graph.principals.values():
         if principal.kind != PrincipalKind.WORKLOAD or credential_grant(graph, principal) is None:

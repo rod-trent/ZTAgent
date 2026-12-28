@@ -35,6 +35,7 @@ DEMO_ORDER = [
     "agent_as_human:g-copilot-mail",
     "fresh_broad_agent_tool:g-mcp-sites",
     "broad_data_consent:g-legacy-dir",
+    "permission_to_credentials:g-legacy-dir",
     "stale_secret:p-legacy",
     "unowned_principal:p-legacy",
     "owner_can_add_credential:p-ada:p-vendor",
@@ -53,6 +54,7 @@ DEMO_DISPOSITIONS = {
     "agent_as_human:g-copilot-mail": "approve",
     "fresh_broad_agent_tool:g-mcp-sites": "approve",
     "broad_data_consent:g-legacy-dir": "approve",
+    "permission_to_credentials:g-legacy-dir": "approve",
     "stale_secret:p-legacy": "approve",
     "unowned_principal:p-legacy": "approve",
     "owner_can_add_credential:p-ada:p-vendor": "approve",
@@ -553,6 +555,8 @@ class CharterTests(unittest.TestCase):
         self.assertIn("unguarded_activation:g-ada-ga", packet.side_effects.closes)
 
     def test_group_members_are_ranked_once_membership_is_read(self) -> None:
+        from dataclasses import replace
+
         from ztagent.connectors import apply_group_members
 
         graph = contoso()
@@ -570,13 +574,18 @@ class CharterTests(unittest.TestCase):
             ],
         )
         packets = {item.id: item for item in assess(graph).packets}
-        self.assertNotIn("managed_identity_group_unread:g-ops-etl-host:p-etl", packets)
+        # The nested group is another way in until the map reads who can join it.
+        self.assertIn("managed_identity_group_unread:g-ops-etl-host:p-etl", packets)
         ada = packets["managed_identity_use:p-ada:p-etl"]
         self.assertIn("managed_identity_use:u-ben:p-etl", packets)
         self.assertIn("through the group ETL Operators", ada.summary)
         self.assertEqual(ada.evidence.get("group_id"), "g-ops")
         self.assertIn("including Ben Ortiz", ada.side_effects.wider_scope)
-        self.assertNotIn("g-nested", graph.principals)
+        self.assertEqual(graph.principals["g-ops"].nested_ids, ("g-nested",))
+        self.assertNotIn("g-nested", graph.principals["g-ops"].member_ids)
+        graph.principals["g-nested"] = replace(graph.principals["g-nested"], members_read=True)
+        packets = {item.id for item in assess(graph).packets}
+        self.assertNotIn("managed_identity_group_unread:g-ops-etl-host:p-etl", packets)
 
     def test_a_read_action_does_not_run_the_azure_resource(self) -> None:
         from dataclasses import replace

@@ -82,13 +82,14 @@ def read_estate() -> MappedEstate:
         alerts: tuple[Alert, ...] = ()
         from ztagent.azure import azure_configured, read_azure
 
-        from ztagent.entra import read_conditional_access, read_directory_roles
+        from ztagent.entra import read_catalogs, read_conditional_access, read_directory_roles, read_groups
 
         token = _graph_token()
         read_directory_roles(graph, token)
+        read_catalogs(graph, token)
         if azure_configured():
             read_azure(graph)
-        read_group_members(graph, token)
+        read_groups(graph, token)
         read_conditional_access(graph, token)
     else:
         graph = contoso()
@@ -132,7 +133,7 @@ def _graph_configured() -> bool:
 def _read_graph() -> TrustGraph:
     token = _graph_token()
     graph = TrustGraph("Microsoft Graph tenant")
-    for user in _graph_list(token, "/users?$select=id,displayName,userType"):
+    for user in _graph_list(token, "/users?$select=id,displayName,userType,isManagementRestricted"):
         kind = PrincipalKind.GUEST if str(user.get("userType", "")).lower() == "guest" else PrincipalKind.HUMAN
         graph.add_principal(
             Principal(
@@ -140,11 +141,14 @@ def _read_graph() -> TrustGraph:
                 name=str(user.get("displayName") or user["id"]),
                 kind=kind,
                 created_days_ago=0,
+                locks=("restricted",) if user.get("isManagementRestricted") else (),
             )
         )
+    owners: dict[str, list[str]] = {}
+    app_ids: dict[str, str] = {}
     for item in _graph_list(
         token,
-        "/servicePrincipals?$select=id,displayName,servicePrincipalType,alternativeNames",
+        "/servicePrincipals?$select=id,appId,displayName,servicePrincipalType,alternativeNames,appRoles",
     ):
         kind = (
             PrincipalKind.WORKLOAD
@@ -177,22 +181,108 @@ def _read_graph() -> TrustGraph:
                 identity_scope=scope,
                 identity_resource_id=identity_resource_id,
                 rbac_read=kind != PrincipalKind.WORKLOAD,
+                app_roles=_other_api_roles(item),
             )
         )
-        owner_ids: list[str] = []
-        for owner in _graph_list(token, f"/servicePrincipals/{principal_id}/owners?$select=id"):
-            owner_id = str(owner.get("id", ""))
-            if owner_id in graph.principals and owner_id not in owner_ids:
-                owner_ids.append(owner_id)
+        if kind == PrincipalKind.SERVICE_PRINCIPAL and item.get("appId"):
+            app_ids[principal_id] = str(item["appId"]).lower()
+        rows = _graph_list(token, f"/servicePrincipals/{principal_id}/owners?$select=id")
+        owners[principal_id] = [str(owner.get("id", "")) for owner in rows]
+    # An application can own one that Graph listed before it, so owners are matched once all are on the map.
+    for principal_id, found in owners.items():
+        owner_ids = tuple(dict.fromkeys(owner_id for owner_id in found if owner_id in graph.principals))
         if owner_ids:
-            current = graph.principals[principal_id]
             graph.principals[principal_id] = replace(
-                current,
-                owner_id=owner_ids[0],
-                owner_ids=tuple(owner_ids),
+                graph.principals[principal_id], owner_id=owner_ids[0], owner_ids=owner_ids
             )
+    _read_registrations(graph, token, app_ids)
     _read_app_roles(graph, token)
     return graph
+
+
+REGISTRATIONS_UNREAD = "App registrations and their owners"
+AGENTS_UNREAD = "Agent identity blueprints"
+REGISTRATION_OWNERS_UNREAD = "the owners of its app registration"
+# Microsoft Graph, and the retired Azure AD Graph. Only a permission that is ranked on its own can assign their app roles.
+_GRAPH_APP_IDS = frozenset({"00000003-0000-0000-c000-000000000000", "00000002-0000-0000-c000-000000000000"})
+
+
+def _other_api_roles(item: dict) -> tuple[str, ...]:
+    """The application permissions an API exposes, unless the API is Microsoft Graph."""
+
+    if str(item.get("appId") or "").lower() in _GRAPH_APP_IDS:
+        return ()
+    return tuple(
+        str(role.get("value"))
+        for role in item.get("appRoles") or []
+        if isinstance(role, dict)
+        and role.get("value")
+        and role.get("isEnabled") is not False
+        and "Application" in (role.get("allowedMemberTypes") or [])
+    )
+
+
+def locks_credentials(raw: object) -> bool:
+    """True when an app instance lock stops new sign-in credentials on the service principal."""
+
+    lock = raw if isinstance(raw, dict) else {}
+    return bool(lock.get("isEnabled")) and bool(lock.get("allProperties") or lock.get("credentialsWithUsageVerify"))
+
+
+def _read_registrations(graph: TrustGraph, token: str, app_ids: dict[str, str]) -> None:
+    """Match each service principal with its app registration, its owners, and its credential lock.
+
+    An owner of the registration can add a credential to it, and the lock covers
+    only the service principal. An agent identity has no credential of its own. It
+    signs in with the credentials of its blueprint, which is a registration too.
+    """
+
+    if not app_ids:
+        return
+    blueprints: dict[str, str] = {}
+    try:
+        rows = _graph_list(token, "/servicePrincipals/microsoft.graph.agentIdentity?$select=id,agentIdentityBlueprintId")
+        blueprints = {str(row.get("id") or ""): str(row.get("agentIdentityBlueprintId") or "").lower() for row in rows}
+    except ConnectorError:
+        graph.unread = (*graph.unread, AGENTS_UNREAD)
+    try:
+        rows = _graph_list(token, "/applications?$select=id,appId,displayName,servicePrincipalLockConfiguration")
+    except ConnectorError:
+        graph.unread = (*graph.unread, REGISTRATIONS_UNREAD)
+        rows = None
+    registered = {str(row.get("appId") or "").lower(): row for row in rows or []}
+    owners: dict[str, tuple[str, ...] | None] = {}
+    for principal_id, app_id in app_ids.items():
+        agent = principal_id in blueprints
+        locks = ["agent"] if agent else []
+        row = registered.get(blueprints[principal_id] if agent else app_id)
+        found: tuple[str, ...] | None = ()
+        registration_id = ""
+        if row is not None:
+            registration_id = str(row.get("id") or "")
+            if registration_id not in owners:
+                owners[registration_id] = _registration_owners(graph, token, registration_id)
+            found = owners[registration_id]
+            if locks_credentials(row.get("servicePrincipalLockConfiguration")):
+                locks.append("credentials")
+        elif rows is not None:
+            locks.append("elsewhere")
+        graph.principals[principal_id] = replace(
+            graph.principals[principal_id],
+            registration_id=registration_id,
+            registration_owner_ids=found or (),
+            access_unread=(REGISTRATION_OWNERS_UNREAD,) if found is None else (),
+            locks=tuple(locks),
+        )
+
+
+def _registration_owners(graph: TrustGraph, token: str, registration_id: str) -> tuple[str, ...] | None:
+    try:
+        rows = _graph_list(token, f"/applications/{registration_id}/owners?$select=id")
+    except ConnectorError:
+        return None
+    found = (str(row.get("id") or "") for row in rows)
+    return tuple(dict.fromkeys(owner_id for owner_id in found if owner_id in graph.principals))
 
 
 def _read_app_roles(graph: TrustGraph, token: str) -> None:
@@ -228,6 +318,9 @@ def _read_app_roles(graph: TrustGraph, token: str) -> None:
             )
 
 
+_GROUP_FIELDS = "id,displayName,groupTypes,onPremisesSyncEnabled,isAssignableToRole,isManagementRestricted"
+
+
 def read_group_members(graph: TrustGraph, token: str) -> None:
     """Read every member of each group that holds Azure access or an Entra role, including nested groups."""
 
@@ -235,20 +328,39 @@ def read_group_members(graph: TrustGraph, token: str) -> None:
         if group.kind != PrincipalKind.GROUP or group.members_read:
             continue
         try:
-            details = _graph_get(token, f"/groups/{group.id}?$select=id,displayName")
+            details = _graph_get(token, f"/groups/{group.id}?$select={_GROUP_FIELDS}")
             members = _graph_list(
                 token,
                 f"/groups/{group.id}/transitiveMembers?$select=id,displayName,userType",
             )
         except ConnectorError:
             continue
-        apply_group_members(graph, group.id, str(details.get("displayName") or ""), members)
+        apply_group_members(graph, group.id, str(details.get("displayName") or ""), members, locks=group_locks(details))
 
 
-def apply_group_members(graph: TrustGraph, group_id: str, name: str, members: list[dict]) -> None:
-    """Record a group's members. A user who is not on the map yet is added as a person."""
+def group_locks(details: dict) -> tuple[str, ...]:
+    """What limits who can change the group's members, from its Graph properties."""
+
+    found = {
+        "synced": details.get("onPremisesSyncEnabled"),
+        "dynamic": "DynamicMembership" in (details.get("groupTypes") or []),
+        "role_assignable": details.get("isAssignableToRole"),
+        "restricted": details.get("isManagementRestricted"),
+        "unified": "Unified" in (details.get("groupTypes") or []),
+    }
+    return tuple(name for name, value in found.items() if value)
+
+
+def apply_group_members(
+    graph: TrustGraph, group_id: str, name: str, members: list[dict], *, locks: tuple[str, ...] = ()
+) -> None:
+    """Record a group's members. A user who is not on the map yet is added as a person.
+
+    A nested group goes on the map too, because a person can be eligible to join it.
+    """
 
     member_ids: list[str] = []
+    nested_ids: list[str] = []
     for member in members:
         member_id = str(member.get("id") or "")
         if not member_id:
@@ -256,6 +368,25 @@ def apply_group_members(graph: TrustGraph, group_id: str, name: str, members: li
         kind = str(member.get("@odata.type") or "").lower()
         if member_id not in graph.principals:
             if kind.endswith("group"):
+                graph.add_principal(
+                    Principal(
+                        id=member_id,
+                        name=str(member.get("displayName") or member_id),
+                        kind=PrincipalKind.GROUP,
+                        members_read=False,
+                    )
+                )
+                nested_ids.append(member_id)
+                continue
+            if kind.endswith("serviceprincipal"):
+                graph.add_principal(
+                    Principal(
+                        id=member_id,
+                        name=str(member.get("displayName") or member_id),
+                        kind=PrincipalKind.SERVICE_PRINCIPAL,
+                    )
+                )
+                member_ids.append(member_id)
                 continue
             if not kind.endswith("user"):
                 continue
@@ -267,14 +398,18 @@ def apply_group_members(graph: TrustGraph, group_id: str, name: str, members: li
             graph.add_principal(
                 Principal(id=member_id, name=str(member.get("displayName") or member_id), kind=person_kind)
             )
-        if member_id not in member_ids and graph.principals[member_id].kind != PrincipalKind.GROUP:
-            member_ids.append(member_id)
+        found = nested_ids if graph.principals[member_id].kind == PrincipalKind.GROUP else member_ids
+        if member_id not in found and member_id != group_id:
+            found.append(member_id)
     group = graph.principals[group_id]
     graph.principals[group_id] = replace(
         group,
         name=name or group.name,
         members_read=True,
         member_ids=tuple(member_ids),
+        nested_ids=tuple(nested_ids),
+        fixed_membership=bool({"synced", "dynamic"} & set(locks)),
+        locks=locks,
     )
 
 
@@ -379,8 +514,8 @@ def _graph_get(token: str, path: str) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def _graph_list(token: str, path: str) -> list[dict]:
-    url = "https://graph.microsoft.com/v1.0" + path
+def _graph_list(token: str, path: str, version: str = "v1.0") -> list[dict]:
+    url = f"https://graph.microsoft.com/{version}{path}"
     found: list[dict] = []
     while url:
         request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})

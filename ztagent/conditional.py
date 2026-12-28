@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ztagent.groups import ANYONE, APPS, PEOPLE, has_active_person, ways_into
 from ztagent.models import AccessPolicy, Mechanism, Principal, PrincipalKind, TrustGraph
 
 ENTRA_ROLES_UNREAD = "Entra role assignments"
@@ -51,6 +52,8 @@ class ContextCheck:
     detail: str = ""
     # True when a sign-in from earlier in the session can satisfy it.
     earlier_sign_in: bool = False
+    # True when MFA is all it asks for, so someone who can add an MFA method for the person can pass it.
+    mfa_only: bool = False
 
     @property
     def guards(self) -> bool:
@@ -96,20 +99,25 @@ def access_policy(raw: dict) -> AccessPolicy | None:
 
 
 def context_check(graph: TrustGraph, context: str, principal_id: str) -> ContextCheck:
-    """What the context asks of a person. For a group, the weakest answer among its members."""
+    """What the context asks of a person. For a group, the weakest answer among its members, or among
+    the people who can join when it has none.
+    """
 
     if graph.access_policies is None or not context:
         return ContextCheck("unread")
     holder = graph.principals.get(principal_id)
     if holder is not None and holder.kind == PrincipalKind.GROUP and holder.members_read:
-        people = [
-            member
-            for member in (graph.principals.get(member_id) for member_id in holder.member_ids)
-            if member is not None and member.kind in {PrincipalKind.HUMAN, PrincipalKind.GUEST}
-        ]
+        active = has_active_person(graph, holder)
+        people = {
+            person.id: person
+            for person, steps in ways_into(graph, holder.id)
+            if person.kind in PEOPLE and (not steps or not active)
+        }
         if people:
-            checks = [_check(graph, context, person.id, person) for person in people]
+            checks = [_check(graph, context, person_id, person) for person_id, person in people.items()]
             return min(checks, key=lambda check: _WORST_FIRST.index(check.status))
+    if holder is not None and holder.kind in APPS:
+        return ContextCheck("unevaluated", f"{holder.name} is an application, and these policies are for people")
     return _check(graph, context, principal_id, holder)
 
 
@@ -120,8 +128,8 @@ def _check(graph: TrustGraph, context: str, principal_id: str, holder: Principal
         if context.lower() in {item.lower() for item in policy.contexts}
     ]
     if not targeting:
-        return ContextCheck("fallback", earlier_sign_in=True)
-    who = holder.name if holder is not None else principal_id
+        return ContextCheck("fallback", earlier_sign_in=True, mfa_only=True)
+    who = "every user" if principal_id == ANYONE else holder.name if holder is not None else principal_id
     enforced: list[AccessPolicy] = []
     unsure: list[str] = []
     reasons: list[str] = []
@@ -178,7 +186,8 @@ def _check(graph: TrustGraph, context: str, principal_id: str, holder: Principal
         detail = f'the policy "{best.name}" asks for {best.asks}'
         if best.every_time:
             detail += " and a new sign-in every time"
-        return ContextCheck("enforced", detail, not best.every_time and best.asks != "a block")
+        only = all(policy.asks == "MFA" for policy in enforced)
+        return ContextCheck("enforced", detail, not best.every_time and best.asks != "a block", only)
     if unsure:
         return ContextCheck("unevaluated", _join(unsure + reasons))
     return ContextCheck("not_enforced", _join(reasons))

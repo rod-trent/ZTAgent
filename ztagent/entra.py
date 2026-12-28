@@ -1,4 +1,4 @@
-"""Read Entra role assignments, PIM for Entra roles, and Conditional Access from Graph.
+"""Read Entra roles, the ways into a group, PIM for both, and Conditional Access from Graph.
 
 The cartographer calls this only after a person authorizes the map. A read that
 fails is recorded on the graph, so the map can say what it does not know.
@@ -13,6 +13,19 @@ from ztagent import connectors
 from ztagent.azure import activation_policy, policy_rules
 from ztagent.conditional import ENTRA_ROLES_UNREAD, access_policy, entra_role_resource
 from ztagent.connectors import ConnectorError
+from ztagent.groups import (
+    APPS,
+    MEMBER,
+    OWNER,
+    PEOPLE,
+    group_resource,
+    is_step,
+    opens,
+    role_scope,
+    scope_unread,
+    step_group,
+    ways_into,
+)
 from ztagent.models import (
     Grant,
     Mechanism,
@@ -23,35 +36,55 @@ from ztagent.models import (
     Sensitivity,
     TrustGraph,
 )
+from ztagent.policy import (
+    ASSIGNS_ANY_ROLE,
+    CREDENTIAL_POWERS,
+    GROUP_POWERS,
+    RESETS_ANYONE,
+    USER_POWERS,
+    action_powers,
+)
 
+CATALOGS_UNREAD = "Entitlement management catalogs"
 ELIGIBLE_UNREAD = "Entra PIM eligible assignments"
 ACTIVATIONS_UNREAD = "Entra PIM activations"
+GROUP_ELIGIBLE_UNREAD = "the eligible members and owners"
+GROUP_OWNERS_UNREAD = "the owners"
+GROUP_APP_MEMBERS_UNREAD = "the application members"
+GROUP_APP_OWNERS_UNREAD = "the application owners"
+GROUP_UNRESOLVED = "some eligible members and owners"
 
 _ROLES = "/roleManagement/directory"
-_ROLE_POLICIES = (
-    "/policies/roleManagementPolicyAssignments?$filter="
-    + urllib.parse.quote("scopeId eq '/' and scopeType eq 'DirectoryRole'")
-    + "&$expand=policy($expand=rules)"
-)
+_GROUP_PIM = "/identityGovernance/privilegedAccess/group"
+_ACCESS = {"member": MEMBER, "owner": OWNER}
+
+
+def _settings_path(scope: str, kind: str) -> str:
+    return (
+        "/policies/roleManagementPolicyAssignments?$filter="
+        + urllib.parse.quote(f"scopeId eq '{scope}' and scopeType eq '{kind}'")
+        + "&$expand=policy($expand=rules)"
+    )
 
 
 def read_directory_roles(graph: TrustGraph, token: str) -> None:
     """Add standing, eligible, and activated Entra roles, then the PIM settings for each role."""
 
     try:
-        definitions = connectors._graph_list(token, f"{_ROLES}/roleDefinitions?$select=id,displayName")
+        definitions = connectors._graph_list(token, f"{_ROLES}/roleDefinitions?$select=id,displayName,rolePermissions")
     except ConnectorError:
         _unread(graph, ENTRA_ROLES_UNREAD, ELIGIBLE_UNREAD)
         return
     names = {str(item.get("id") or "").lower(): str(item.get("displayName") or "") for item in definitions}
+    powers = {str(item.get("id") or "").lower(): role_powers(item) for item in definitions}
     try:
         for item in connectors._graph_list(token, f"{_ROLES}/roleAssignments?$expand=principal"):
-            _add_role(graph, item, names)
+            _add_role(graph, item, names, powers)
     except ConnectorError:
         _unread(graph, ENTRA_ROLES_UNREAD)
     try:
         for item in connectors._graph_list(token, f"{_ROLES}/roleEligibilityScheduleInstances?$expand=principal"):
-            _add_role(graph, item, names, pim="eligible")
+            _add_role(graph, item, names, powers, pim="eligible")
     except ConnectorError:
         _unread(graph, ELIGIBLE_UNREAD)
     try:
@@ -61,6 +94,91 @@ def read_directory_roles(graph: TrustGraph, token: str) -> None:
     except ConnectorError:
         _unread(graph, ACTIVATIONS_UNREAD)
     _read_role_settings(graph, token)
+    _read_role_scopes(graph, token)
+
+
+def role_powers(definition: dict) -> tuple[str, ...] | None:
+    """What a role definition lets its holder change, or None when Graph did not return its permissions.
+
+    A permission with a condition, such as only for applications the person owns, is not counted.
+    """
+
+    rows = definition.get("rolePermissions")
+    if not isinstance(rows, list) or not rows:
+        return None
+    name = definition.get("displayName")
+    if name in ASSIGNS_ANY_ROLE:
+        # Ranked for every role already.
+        return ()
+    actions = [
+        str(action)
+        for row in rows
+        if isinstance(row, dict) and not row.get("condition")
+        for action in row.get("allowedResourceActions") or []
+    ]
+    found = action_powers(actions)
+    if name in RESETS_ANYONE and "passwords" in found:
+        found = found - {"passwords"} | {"all_passwords"}
+    return tuple(sorted(found))
+
+
+def _read_role_scopes(graph: TrustGraph, token: str) -> None:
+    """Read which groups, people, or applications a role covers when it is limited to part of the directory."""
+
+    read: dict[tuple[str, frozenset[str]], tuple[str, ...] | None] = {}
+    for grant in list(graph.grants.values()):
+        scope, powers = role_scope(grant), opens(grant)
+        if not scope or not powers:
+            continue
+        kinds = {"group": GROUP_POWERS, "user": USER_POWERS, "application": CREDENTIAL_POWERS | {"app_roles"}}
+        key = (scope, frozenset(kind for kind, needs in kinds.items() if powers & needs))
+        if key not in read:
+            read[key] = _scope_ids(graph, token, *key)
+        if read[key] is None:
+            _unread(graph, scope_unread(graph.resources[grant.resource_id].name))
+        else:
+            graph.grants[grant.id] = replace(grant, applies_to=read[key])
+
+
+def _scope_ids(graph: TrustGraph, token: str, scope: str, kinds: frozenset[str]) -> tuple[str, ...] | None:
+    unit = "/administrativeunits/"
+    try:
+        if scope.lower().startswith(unit):
+            # An administrative unit holds groups and people. It does not hold applications.
+            path = f"/directory/administrativeUnits/{scope[len(unit):]}/members/microsoft.graph."
+            return tuple(
+                str(row.get("id") or "")
+                for kind in sorted(kinds - {"application"})
+                for row in connectors._graph_list(token, f"{path}{kind}?$select=id")
+            )
+        object_id = scope.strip("/")
+        if object_id in graph.principals or "application" not in kinds:
+            return (object_id,)
+        # A role scoped to an app registration names the registration. The map has its service principal.
+        app_id = str(connectors._graph_get(token, f"/applications/{object_id}?$select=appId").get("appId") or "")
+        found = connectors._graph_get(token, f"/servicePrincipals(appId='{app_id}')?$select=id")
+        return (object_id, str(found.get("id") or ""))
+    except ConnectorError:
+        return None
+
+
+def read_catalogs(graph: TrustGraph, token: str) -> None:
+    """Read what entitlement management can hand out, when something on the map can hand it out."""
+
+    if not any("packages" in opens(grant) for grant in graph.grants.values()):
+        return
+    base = "/identityGovernance/entitlementManagement/catalogs"
+    held: dict[str, str] = {}
+    try:
+        for catalog in connectors._graph_list(token, f"{base}?$select=id"):
+            for row in connectors._graph_list(token, f"{base}/{catalog.get('id')}/resources"):
+                origin = str(row.get("originId") or row.get("id") or "")
+                if origin:
+                    held[origin] = str(row.get("displayName") or origin)
+    except ConnectorError:
+        _unread(graph, CATALOGS_UNREAD)
+        return
+    graph.catalog = held
 
 
 def mark_role_activations(graph: TrustGraph, instances: list[dict]) -> None:
@@ -117,7 +235,10 @@ def read_conditional_access(graph: TrustGraph, token: str) -> None:
     people: set[str] = set()
     for grant in grants:
         holder = graph.principals[grant.principal_id]
-        people.update(holder.member_ids if holder.kind == PrincipalKind.GROUP else (holder.id,))
+        if holder.kind == PrincipalKind.GROUP:
+            people.update(person.id for person, _ in ways_into(graph, holder.id))
+        else:
+            people.add(holder.id)
     for person_id in sorted(people):
         person = graph.principals.get(person_id)
         if person is None or person.kind not in {PrincipalKind.HUMAN, PrincipalKind.GUEST}:
@@ -130,11 +251,200 @@ def read_conditional_access(graph: TrustGraph, token: str) -> None:
         graph.memberships[person_id] = tuple(sorted(held & groups))
 
 
+def read_groups(graph: TrustGraph, token: str) -> None:
+    """Read each group that holds access: its members, its owners, and who PIM lets join or own it.
+
+    A group nested inside it, or eligible to join it, is another way in, so
+    those groups are read until no new one appears.
+    """
+
+    activated: dict[str, set[str]] = {}
+    done: set[str] = set()
+    while waiting := [
+        item.id for item in graph.principals.values() if item.kind == PrincipalKind.GROUP and item.id not in done
+    ]:
+        connectors.read_group_members(graph, token)
+        for group_id in waiting:
+            done.add(group_id)
+            if graph.principals[group_id].members_read:
+                activated[group_id] = _read_group_access(graph, token, group_id)
+    _drop_activated_members(graph, token, activated)
+    for group_id in done:
+        steps = [
+            grant
+            for grant in graph.grants.values()
+            if grant.pim and is_step(grant) and step_group(grant) == group_id
+        ]
+        if steps:
+            _apply_settings(graph, token, steps, _settings_path(group_id, "Group"))
+
+
+def _read_group_access(graph: TrustGraph, token: str, group_id: str) -> set[str]:
+    """Add the group's owners and PIM steps. Return the members who are in it only by activation."""
+
+    group = graph.principals[group_id]
+    if group.fixed_membership:
+        # An owner cannot add a member here, and PIM for Groups does not support these groups.
+        return set()
+    unread: list[str] = []
+    query = "?$filter=" + urllib.parse.quote(f"groupId eq '{group_id}'") + "&$expand=principal"
+    try:
+        eligible = connectors._graph_list(token, f"{_GROUP_PIM}/eligibilityScheduleInstances{query}")
+    except ConnectorError:
+        eligible = []
+        unread.append(GROUP_ELIGIBLE_UNREAD)
+    try:
+        instances = connectors._graph_list(token, f"{_GROUP_PIM}/assignmentScheduleInstances{query}")
+    except ConnectorError:
+        instances = []
+        _unread(graph, f"PIM activations for the group {group.name}")
+    try:
+        owners = connectors._graph_list(token, f"/groups/{group_id}/owners?$select=id,displayName,userType")
+    except ConnectorError:
+        owners = []
+        unread.append(GROUP_OWNERS_UNREAD)
+    apps = _read_applications(token, f"/groups/{group_id}/transitiveMembers")
+    if apps is None:
+        unread.append(GROUP_APP_MEMBERS_UNREAD)
+    _add_application_members(graph, group_id, apps or [])
+    app_owners = _read_applications(token, f"/groups/{group_id}/owners")
+    if app_owners is None:
+        unread.append(GROUP_APP_OWNERS_UNREAD)
+    owners = owners + (app_owners or [])
+
+    def key(item: dict) -> tuple[str, str]:
+        return str(item.get("principalId") or ""), str(item.get("accessId") or "").lower()
+
+    def kind(item: dict) -> str:
+        return str(item.get("assignmentType") or "").lower()
+
+    assigned = {key(item) for item in instances if kind(item) == "assigned"}
+    active = {key(item): item for item in instances if kind(item) == "activated" and key(item) not in assigned}
+    resolved = []
+    for item in eligible:
+        ends = str(item.get("endDateTime") or "")
+        resolved.append(_add_step(graph, group_id, *key(item), item.get("principal"), "eligible", ends))
+    for (person_id, access), item in active.items():
+        ends = str(item.get("endDateTime") or "")
+        resolved.append(_add_step(graph, group_id, person_id, access, item.get("principal"), "activated", ends))
+    for item in owners:
+        owner_id = str(item.get("id") or "")
+        if (owner_id, "owner") not in active:
+            resolved.append(_add_step(graph, group_id, owner_id, "owner", item))
+    if not all(resolved):
+        unread.append(GROUP_UNRESOLVED)
+    graph.principals[group_id] = replace(graph.principals[group_id], access_unread=tuple(unread))
+    return {person_id for person_id, access in active if access == "member"}
+
+
+def _read_applications(token: str, path: str) -> list[dict] | None:
+    """The applications in a group's member or owner list, or None when the read failed.
+
+    Graph v1.0 leaves service principals out of both lists and does not say so.
+    Microsoft's documented workaround is the beta endpoint.
+    """
+
+    try:
+        rows = connectors._graph_list(token, f"{path}?$select=id,displayName", version="beta")
+    except ConnectorError:
+        return None
+    kinds = (".serviceprincipal", ".agentidentity")
+    return [row for row in rows if str(row.get("@odata.type") or "").lower().endswith(kinds)]
+
+
+def _add_application_members(graph: TrustGraph, group_id: str, rows: list[dict]) -> None:
+    found = [str(row.get("id") or "") for row in rows if _known_or_added(graph, row)]
+    group = graph.principals[group_id]
+    graph.principals[group_id] = replace(
+        group, member_ids=tuple(dict.fromkeys((*group.member_ids, *found)))
+    )
+
+
+def _known_or_added(graph: TrustGraph, row: dict) -> bool:
+    principal_id = str(row.get("id") or "")
+    return bool(principal_id) and (principal_id in graph.principals or _add_holder(graph, principal_id, row))
+
+
+def _add_step(
+    graph: TrustGraph, group_id: str, principal_id: str, access: str, raw: object, pim: str = "", ends: str = ""
+) -> bool:
+    """Add one way into the group. False when the map cannot tell who holds it."""
+
+    permission = _ACCESS.get(access)
+    if permission is None or not principal_id:
+        return False
+    if principal_id not in graph.principals and not _add_holder(graph, principal_id, raw):
+        kind = str(raw.get("@odata.type") or "").lower() if isinstance(raw, dict) else ""
+        return kind.endswith(".device")
+    if graph.principals[principal_id].kind not in PEOPLE | APPS | {PrincipalKind.GROUP}:
+        return True
+    grant_id = f"group-{pim or 'active'}-{access}/{group_id}/{principal_id}"
+    if grant_id in graph.grants:
+        return True
+    resource_id = group_resource(group_id)
+    if resource_id not in graph.resources:
+        graph.add_resource(
+            Resource(resource_id, graph.principals[group_id].name, ResourceKind.GROUP, Sensitivity.MODERATE)
+        )
+    graph.add_grant(
+        Grant(
+            grant_id,
+            principal_id,
+            resource_id,
+            permission,
+            Mechanism.GROUP,
+            standing=not pim,
+            pim=pim,
+            ends=ends,
+            role_definition_id=access,
+        )
+    )
+    return True
+
+
+def _drop_activated_members(graph: TrustGraph, token: str, activated: dict[str, set[str]]) -> None:
+    """Take a person who is in a group only by activation off its active members.
+
+    Graph lists them as members until the activation ends. A group above it
+    lists them too, so its direct members decide whether they belong there anyway.
+    """
+
+    direct: dict[str, set[str]] = {}
+
+    def members_of(group_id: str) -> set[str]:
+        if group_id not in direct:
+            rows = connectors._graph_list(token, f"/groups/{group_id}/members?$select=id")
+            direct[group_id] = {str(row.get("id") or "") for row in rows}
+        return direct[group_id]
+
+    for group_id in activated:
+        group = graph.principals[group_id]
+        inside = (group_id, *group.nested_ids)
+        gone = {person for item in inside for person in activated.get(item, ())} & set(group.member_ids)
+        if not gone:
+            continue
+        keep: set[str] = set()
+        if group.nested_ids:
+            try:
+                keep = {person for item in inside for person in members_of(item) - activated.get(item, set())}
+            except ConnectorError:
+                continue
+        graph.principals[group_id] = replace(
+            group, member_ids=tuple(item for item in group.member_ids if item not in gone or item in keep)
+        )
+
+
 def _unread(graph: TrustGraph, *items: str) -> None:
     graph.unread = tuple(dict.fromkeys(graph.unread + items))
 
 
-def _add_role(graph: TrustGraph, item: dict, names: dict[str, str], pim: str = "") -> None:
+def _add_role(
+    graph: TrustGraph,
+    item: dict,
+    names: dict[str, str],
+    powers: dict[str, tuple[str, ...] | None],
+    pim: str = "",
+) -> None:
     grant_id = str(item.get("id") or "")
     role_id = str(item.get("roleDefinitionId") or "")
     principal_id = str(item.get("principalId") or "")
@@ -165,18 +475,22 @@ def _add_role(graph: TrustGraph, item: dict, names: dict[str, str], pim: str = "
             pim=pim,
             ends=str(item.get("endDateTime") or "") if pim else "",
             role_definition_id=role_id,
+            powers=powers.get(role_id.lower()),
         )
     )
 
 
 def _add_holder(graph: TrustGraph, principal_id: str, raw: object) -> bool:
-    """Add a group or a person who is not on the map yet."""
+    """Add a group, a person, or an application that is not on the map yet."""
 
     details = raw if isinstance(raw, dict) else {}
     kind = str(details.get("@odata.type") or "").lower()
     name = str(details.get("displayName") or principal_id)
     if kind.endswith(".group"):
         graph.add_principal(Principal(id=principal_id, name=name, kind=PrincipalKind.GROUP, members_read=False))
+        return True
+    if kind.endswith((".serviceprincipal", ".agentidentity")):
+        graph.add_principal(Principal(id=principal_id, name=name, kind=PrincipalKind.SERVICE_PRINCIPAL))
         return True
     if kind.endswith(".user"):
         guest = str(details.get("userType") or "").lower() == "guest"
@@ -193,8 +507,14 @@ def _read_role_settings(graph: TrustGraph, token: str) -> None:
     ]
     if not grants:
         return
+    _apply_settings(graph, token, grants, _settings_path("/", "DirectoryRole"))
+
+
+def _apply_settings(graph: TrustGraph, token: str, grants: list[Grant], path: str) -> None:
+    """Set what PIM asks for on each grant. A failed read leaves activation_read False."""
+
     try:
-        rows = connectors._graph_list(token, _ROLE_POLICIES)
+        rows = connectors._graph_list(token, path)
     except ConnectorError:
         return
     assignments = []

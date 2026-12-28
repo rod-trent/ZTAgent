@@ -17,7 +17,27 @@ from ztagent.models import (
     SideEffects,
     TrustGraph,
 )
-from ztagent.rules import proposed_person, scope_label
+from ztagent.groups import APPS, OWNER, is_step, is_writer, ways_into
+from ztagent.rules import UNREAD_RULES, proposed_person, scope_label
+
+# The same person can reach the same access another way, so the fix for one way can leave the finding.
+_MANY_WAYS = frozenset(
+    {"managed_identity_use", "managed_identity_attach", "group_path_to_role"}
+)
+
+
+# The fix takes a power away: a Graph permission, or an Entra role.
+PERMISSION_RULES = frozenset(
+    {
+        "permission_to_role",
+        "permission_to_groups",
+        "permission_to_credentials",
+        "permission_to_packages",
+        "permission_to_users",
+        "permission_to_settings",
+        "permission_to_app_roles",
+    }
+)
 
 
 def clone_graph(graph: TrustGraph) -> TrustGraph:
@@ -31,6 +51,7 @@ def clone_graph(graph: TrustGraph) -> TrustGraph:
     copy.unread = graph.unread
     copy.access_policies = graph.access_policies
     copy.memberships = dict(graph.memberships)
+    copy.catalog = graph.catalog
     return copy
 
 
@@ -42,20 +63,12 @@ def side_effects(graph: TrustGraph, packet: DecisionPacket, rank) -> SideEffects
     later = {item.id: item.score for item in rank(after)}
     closes = tuple(sorted(packet_id for packet_id in before if packet_id not in later))
     opens = tuple(sorted(packet_id for packet_id in later if packet_id not in before))
-    if (
-        packet.rule_id
-        in {
-            "managed_identity_host_unread",
-            "managed_identity_rbac_unread",
-            "managed_identity_group_unread",
-        }
-        and packet.id in later
-    ):
+    if packet.rule_id in UNREAD_RULES and packet.id in later:
         return SideEffects(
             closes,
             opens,
             (),
-            "The finding stays until the map reads the Azure resource, the RBAC assignment, or the group membership.",
+            "The finding stays until the map reads the Azure resource, the RBAC assignment, or who can get into the group.",
         )
     deltas = tuple(
         ScoreDelta(packet_id, before[packet_id], later[packet_id])
@@ -64,6 +77,9 @@ def side_effects(graph: TrustGraph, packet: DecisionPacket, rank) -> SideEffects
     )
     wider = wider_scope(graph, after, packet)
     summary = _summary(closes, opens, deltas)
+    if packet.rule_id in _MANY_WAYS and packet.id in later:
+        moved = summary if closes or opens or deltas else ""
+        summary = f"This finding stays, because another path reaches the same access. {moved}".strip()
     if wider:
         summary = f"{summary} {wider}"
     return SideEffects(closes, opens, deltas, summary, wider)
@@ -84,6 +100,8 @@ def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) ->
             continue
         holder = graph.principals.get(grant.principal_id)
         holder_name = holder.name if holder is not None else grant.principal_id
+        if is_step(grant) and not grant.pim:
+            continue
         if grant.pim and after.grants.get(grant.id) is not None:
             entra = grant.mechanism == Mechanism.DIRECTORY_ROLE
             key = (
@@ -107,6 +125,13 @@ def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) ->
             )
             if others:
                 where = "" if entra else f" on {scope_name}"
+                if is_step(grant):
+                    kind = "owner" if grant.permission == OWNER else "member"
+                    notes.append(
+                        f"PIM settings for {scope_name} cover every eligible {kind}, not one person. "
+                        f"Requiring approval also applies to {', '.join(others)}."
+                    )
+                    continue
                 notes.append(
                     f"PIM settings apply to the role{'' if entra else ' at a scope'}, not to one person. "
                     f"Requiring approval to activate {grant.permission}{where} also applies to {', '.join(others)}."
@@ -125,6 +150,15 @@ def wider_scope(graph: TrustGraph, after: TrustGraph, packet: DecisionPacket) ->
                 f"Removing it ends {grant.permission} for every member"
             )
             text += f", including {', '.join(others)}." if others else "."
+            joiners = sorted(
+                {
+                    person.name
+                    for person, steps in ways_into(graph, holder.id)
+                    if steps and person.id not in holder.member_ids and person.id != packet.principal_id
+                }
+            )
+            if joiners:
+                text += f" It also ends it for others who can get into the group: {', '.join(joiners)}."
             notes.append(text)
         target_id = next(
             (target for target in targets if target != grant.resource_id and graph.reaches(grant, target)),
@@ -176,20 +210,32 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
                 owned,
                 owner_id=remaining[0] if remaining else None,
                 owner_ids=remaining,
+                registration_owner_ids=tuple(
+                    owner_id for owner_id in owned.registration_owner_ids if owner_id != packet.principal_id
+                ),
                 sponsor_id=sponsor,
             )
-    elif rule in {
-        "managed_identity_host_unread",
-        "managed_identity_rbac_unread",
-        "managed_identity_group_unread",
-    }:
+    elif rule in UNREAD_RULES:
         return copy
+    elif packet.evidence.get("fix_member_id"):
+        _remove_member(copy, packet.evidence["group_id"], packet.evidence["fix_member_id"])
+    elif packet.evidence.get("fix_grant_ids"):
+        for grant_id in packet.evidence["fix_grant_ids"].split(","):
+            grant = copy.grants.get(grant_id)
+            if grant is not None and is_writer(grant):
+                _end_writer(copy, grant_id)
+            elif grant is not None and is_step(grant) and not grant.pim:
+                copy.grants.pop(grant_id)
+            else:
+                _end_live(copy, grant_id)
     elif rule in {"managed_identity_use", "managed_identity_attach"} and packet.grant_id:
         _end_live(copy, packet.grant_id)
         run_grant_id = packet.evidence.get("host_grant_id")
         if rule == "managed_identity_attach" and run_grant_id:
             _end_live(copy, run_grant_id)
-    elif rule == "unguarded_activation" and packet.grant_id:
+    elif rule in PERMISSION_RULES and packet.grant_id:
+        _end_writer(copy, packet.grant_id)
+    elif rule in {"unguarded_activation", "group_path_to_role"} and packet.grant_id:
         _end_live(copy, packet.grant_id)
     elif rule == "stale_secret":
         principal = copy.principals[packet.principal_id]
@@ -233,6 +279,26 @@ def _same_setting(first: Grant, second: Grant) -> bool:
     if not first.pim or not second.pim or first.mechanism != second.mechanism or not _same_role(first, second):
         return False
     return first.mechanism == Mechanism.DIRECTORY_ROLE or first.resource_id == second.resource_id
+
+
+def _remove_member(graph: TrustGraph, group_id: str, member_id: str) -> None:
+    """Take a member out of a group, including out of any group inside it."""
+
+    for item in (group_id, *graph.principals[group_id].nested_ids):
+        group = graph.principals.get(item)
+        if group is not None:
+            members = tuple(member for member in group.member_ids if member != member_id)
+            graph.principals[item] = replace(group, member_ids=members)
+
+
+def _end_writer(graph: TrustGraph, grant_id: str) -> None:
+    """An application loses the permission or role. A person's role becomes just-in-time."""
+
+    grant = graph.grants.get(grant_id)
+    if grant is not None and graph.principals[grant.principal_id].kind in APPS:
+        graph.grants.pop(grant_id)
+    else:
+        _end_live(graph, grant_id)
 
 
 def _end_live(graph: TrustGraph, grant_id: str) -> None:

@@ -22,7 +22,7 @@ from ztagent.connectors import ConnectorError, read_estate
 from ztagent.demo import contoso
 from ztagent.engine import assess
 from ztagent.estate import graph_from_dict, graph_to_dict, latest_graph
-from ztagent.rules import map_read_gaps
+from ztagent.rules import UNREAD_RULES, map_read_gaps
 from ztagent.models import DecisionPacket, TrustGraph
 from ztagent.writeback import WriteBackError, apply_authorized
 
@@ -44,13 +44,6 @@ AGENT_TASK = {
 
 MAP_ID = "cartographer:map"
 RANK_ID = "assessor:rank"
-UNREAD_RULES = frozenset(
-    {
-        "managed_identity_host_unread",
-        "managed_identity_rbac_unread",
-        "managed_identity_group_unread",
-    }
-)
 
 
 def is_map_request(request_id: str) -> bool:
@@ -946,7 +939,7 @@ def _acceptance(
         if record.rule_id in UNREAD_RULES and current is not None:
             message = (
                 f"Accepted {record.id}. The map still has not read the Azure resource, "
-                "the RBAC assignment, or the group membership. The finding stays on the ranking."
+                "the RBAC assignment, or who can get into the group. The finding stays on the ranking."
             )
             data.update(
                 {
