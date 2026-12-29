@@ -153,6 +153,9 @@ def score_path(
     capable = grant is not None and (is_broad(grant.permission) or is_privileged(grant.permission))
     if created is not None and created <= DRIFT_DAYS and (sensitive or capable):
         add("drift", DRIFT_POINTS)
+    elif created is None and grant is not None and grant.start_unread and (sensitive or capable):
+        # A role assigned outside PIM can be an attack in progress, so a missing date must not lower it.
+        add("start_unread", DRIFT_POINTS)
 
     if last_used is not None and last_used <= LIVE_USE_DAYS:
         add("live_use", LIVE_USE_POINTS)

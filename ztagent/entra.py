@@ -48,6 +48,9 @@ from ztagent.policy import (
 CATALOGS_UNREAD = "Entitlement management catalogs"
 ELIGIBLE_UNREAD = "Entra PIM eligible assignments"
 ACTIVATIONS_UNREAD = "Entra PIM activations"
+ROLE_DATES_UNREAD = "The audit log entries that say when some Entra roles were assigned"
+# PIM logs the first one, and the directory logs the second even without PIM.
+_ROLE_ADDED = ("Add member to role outside of PIM (permanent)", "Add member to role")
 GROUP_ELIGIBLE_UNREAD = "the eligible members and owners"
 GROUP_OWNERS_UNREAD = "the owners"
 GROUP_APP_MEMBERS_UNREAD = "the application members"
@@ -93,6 +96,7 @@ def read_directory_roles(graph: TrustGraph, token: str) -> None:
         )
     except ConnectorError:
         _unread(graph, ACTIVATIONS_UNREAD)
+    _read_role_dates(graph, token)
     _read_role_settings(graph, token)
     _read_role_scopes(graph, token)
 
@@ -197,7 +201,7 @@ def mark_role_activations(graph: TrustGraph, instances: list[dict]) -> None:
         for item in instances
         if kind(item) == "activated" and key(item) not in assigned
     }
-    # A role assignment has no date of its own. PIM lists when each assigned one started.
+    # A role assignment has no date of its own. PIM lists when each assigned one started, except one made outside PIM.
     ages = {key(item): connectors.days_since(item.get("startDateTime")) for item in instances if kind(item) == "assigned"}
     for grant in list(graph.grants.values()):
         found = (grant.principal_id, grant.resource_id)
@@ -207,6 +211,72 @@ def mark_role_activations(graph: TrustGraph, instances: list[dict]) -> None:
             graph.grants[grant.id] = replace(grant, standing=False, pim="activated", ends=ends[found])
         elif ages.get(found) is not None:
             graph.grants[grant.id] = replace(grant, created_days_ago=ages[found])
+        elif found in ages:
+            graph.grants[grant.id] = replace(grant, outside_pim=True)
+
+
+def _read_role_dates(graph: TrustGraph, token: str) -> None:
+    """Find in the audit log when a role that has no date was assigned.
+
+    The log keeps 7 days on a free tenant and 30 on a paid one. A role it does not
+    show was assigned before that. If the log was not read, the role may be new.
+    """
+
+    undated: dict[tuple[str, str], list[Grant]] = {}
+    for grant in graph.grants.values():
+        if grant.mechanism == Mechanism.DIRECTORY_ROLE and grant.standing and grant.created_days_ago is None:
+            undated.setdefault((grant.principal_id.lower(), grant.role_definition_id.lower()), []).append(grant)
+    if not undated:
+        return
+    events: list[dict] = []
+    complete = True
+    for activity in _ROLE_ADDED:
+        query = urllib.parse.quote(f"activityDisplayName eq '{activity}'")
+        try:
+            events += connectors._graph_list(token, f"/auditLogs/directoryAudits?$filter={query}")
+        except ConnectorError:
+            complete = False
+    for (principal_id, role_id), grants in undated.items():
+        ages = [
+            age
+            for event in events
+            if _adds_role(event, principal_id, role_id, grants[0])
+            and (age := connectors.days_since(event.get("activityDateTime"))) is not None
+        ]
+        for grant in grants:
+            if ages and len(grants) == 1:
+                graph.grants[grant.id] = replace(grant, created_days_ago=min(ages))
+            elif ages or not complete:
+                # The log does not say which scope it was, so two assignments of one role cannot be told apart.
+                graph.grants[grant.id] = replace(grant, start_unread=True)
+    if not complete:
+        _unread(graph, ROLE_DATES_UNREAD)
+
+
+def _adds_role(event: dict, principal_id: str, role_id: str, grant: Grant) -> bool:
+    """True when an audit event gave this principal this role."""
+
+    if str(event.get("result") or "success").lower() != "success":
+        return False
+    starter = event.get("initiatedBy") if isinstance(event.get("initiatedBy"), dict) else {}
+    app = starter.get("app") if isinstance(starter.get("app"), dict) else {}
+    if grant.outside_pim and str(app.get("displayName") or "") == "MS-PIM":
+        # PIM turned on an activation. That is not when the direct assignment was made.
+        return False
+    ids: set[str] = set()
+    named: set[str] = set()
+    for target in event.get("targetResources") or []:
+        if not isinstance(target, dict):
+            continue
+        ids.add(str(target.get("id") or "").lower())
+        if str(target.get("type") or "").lower() == "role":
+            named.add(str(target.get("displayName") or ""))
+        for change in target.get("modifiedProperties") or []:
+            if isinstance(change, dict) and str(change.get("displayName") or "").startswith("Role."):
+                value = str(change.get("newValue") or "").strip('"')
+                named.add(value)
+                ids.add(value.lower())
+    return principal_id in ids and (role_id in ids or grant.permission in named)
 
 
 def read_conditional_access(graph: TrustGraph, token: str) -> None:

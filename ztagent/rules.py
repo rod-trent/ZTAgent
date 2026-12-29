@@ -754,6 +754,19 @@ def _use_phrase(days: int | None) -> str:
     return f"last used {days} days ago"
 
 
+def _start_phrase(grant: Grant) -> str:
+    """When a role was assigned, if that is missing or the role was assigned outside PIM."""
+
+    where = " outside PIM" if grant.outside_pim else ""
+    if grant.created_days_ago is not None:
+        return f" It was assigned{where} {_opened_phrase(grant.created_days_ago)}." if where else ""
+    if grant.start_unread:
+        return f" It was assigned{where}, and the map could not tell when, so it is ranked as if it were new."
+    if where:
+        return " It was assigned outside PIM, and the audit log no longer shows when."
+    return " The map has no date for when it was assigned."
+
+
 def _opened_phrase(days: int) -> str:
     if days == 0:
         return "today"
@@ -1535,6 +1548,10 @@ def _standing_privileged_role(
                 f" An application cannot activate a role in PIM, so first give {_join(apps)} "
                 f"only the permissions needed outside this group."
             )
+        if grant.outside_pim and (
+            grant.start_unread or (grant.created_days_ago is not None and grant.created_days_ago <= DRIFT_DAYS)
+        ):
+            action = f"Check who assigned it, because a role assigned outside PIM can be a sign of an attack. {action}"
         evidence = {}
     return _hit(
         rule_id="standing_privileged_role",
@@ -1543,7 +1560,7 @@ def _standing_privileged_role(
         title="Standing privileged role",
         summary=(
             f"{principal.name} has standing {grant.permission}, "
-            f"{_use_phrase(grant.last_used_days)}."
+            f"{_use_phrase(grant.last_used_days)}.{_start_phrase(grant)}"
         ),
         action=action,
         impact=_grant_impact(principal, grant, resource),

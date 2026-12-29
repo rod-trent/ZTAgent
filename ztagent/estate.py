@@ -143,6 +143,8 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 activation_max=str(item.get("activation_max") or ""),
                 activation_context=str(item.get("activation_context") or ""),
                 powers=None if item.get("powers") is None else tuple(str(value) for value in item["powers"]),
+                outside_pim=bool(item.get("outside_pim", False)),
+                start_unread=bool(item.get("start_unread", False)),
             )
         )
     return graph
@@ -251,6 +253,8 @@ def _grant(item: Grant) -> dict[str, Any]:
         "activation_read": item.activation_read,
         "activation_max": item.activation_max,
         "activation_context": item.activation_context,
+        "outside_pim": item.outside_pim,
+        "start_unread": item.start_unread,
     }
     if item.powers is not None:
         payload["powers"] = list(item.powers)

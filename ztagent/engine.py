@@ -197,7 +197,8 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
         subject = f"{hit.principal.id}:{identity.id}"
     elif hit.rule_id == "group_path_to_role":
         grant = _require_grant(hit)
-        scored = score_path(hit.principal, _on_the_way(graph, hit, grant), hit.resource, hit.rule_id)
+        resource = hit.resource if hit.resource is not None else graph.resource(grant.resource_id)
+        scored = score_path(hit.principal, _on_the_way(graph, hit, grant), _reach(graph, grant, resource), hit.rule_id)
         subject = f"{hit.principal.id}:{grant.id}"
     elif hit.rule_id == "managed_identity_group_unread":
         identity = graph.principal(hit.evidence["identity_id"])
@@ -219,6 +220,12 @@ def _packet(graph: TrustGraph, hit: RuleHit) -> DecisionPacket:
         if held is not None:
             worth = max(worth, graph.resource(held.resource_id), key=lambda item: item.sensitivity.weight)
         scored = score_path(hit.principal, grant, worth, hit.rule_id)
+        subject = grant.id
+    elif hit.rule_id in {"standing_privileged_role", "unguarded_activation"}:
+        # A live read lists every role alike. The role is worth what its holder can do with it.
+        grant = _require_grant(hit)
+        resource = hit.resource if hit.resource is not None else graph.resource(grant.resource_id)
+        scored = score_path(hit.principal, grant, _reach(graph, grant, resource), hit.rule_id)
         subject = grant.id
     else:
         scored = score_path(hit.principal, hit.grant, hit.resource, hit.rule_id)
@@ -290,6 +297,10 @@ def _evidence(hit: RuleHit) -> dict[str, str]:
         data["standing"] = str(grant.standing).lower()
         if grant.created_days_ago is not None:
             data["created_days_ago"] = str(grant.created_days_ago)
+        if grant.outside_pim:
+            data["outside_pim"] = "true"
+        if grant.start_unread:
+            data["start_unread"] = "true"
         if grant.last_used_days is not None:
             data["last_used_days"] = str(grant.last_used_days)
         if grant.exception is not None:

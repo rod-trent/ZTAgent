@@ -182,5 +182,110 @@ class ReadTests(unittest.TestCase):
             self.assertIsNone(days_since(value))
 
 
+GLOBAL_ADMIN = "62e90394-69f5-4237-9190-012177145e10"
+OUTSIDE = "Add member to role outside of PIM (permanent)"
+
+
+def added(days, activity=OUTSIDE, person="u-ada", role=GLOBAL_ADMIN, **extra):
+    """The PIM event names the role as a target. The directory event names it in the changed properties."""
+
+    targets = [{"id": person, "type": "User", "modifiedProperties": []}]
+    if activity == OUTSIDE:
+        targets.append({"id": role, "type": "Role", "displayName": "Some role"})
+    else:
+        targets[0]["modifiedProperties"] = [{"displayName": "Role.TemplateId", "newValue": f'"{role}"'}]
+    return {"activityDisplayName": activity, "activityDateTime": ago(days), "result": "success", "targetResources": targets, **extra}
+
+
+class OutsidePimTests(unittest.TestCase):
+    """Julien Ly's lab result: a role assigned directly comes back from PIM with a null startDateTime."""
+
+    def read(self, start=None, log=(), directory_log=(), scopes=("/",), pim=True):
+        roles = [
+            {"id": f"g-{number}", "principalId": "u-ada", "roleDefinitionId": GLOBAL_ADMIN, "directoryScopeId": scope}
+            for number, scope in enumerate(scopes)
+        ]
+        self.paths = []
+
+        def listed(_token, path, version="v1.0"):
+            self.paths.append(path)
+            self.assertNotIn(" ", path)
+            if "directoryAudits" in path:
+                value = log if "outside" in path else directory_log
+            elif "/roleDefinitions" in path:
+                value = [{"id": GLOBAL_ADMIN, "displayName": "Global Administrator"}]
+            elif "/roleAssignments?" in path:
+                value = roles
+            elif "/roleAssignmentScheduleInstances" in path:
+                value = [{**item, "assignmentType": "Assigned", "startDateTime": start} for item in roles]
+                value = value if pim else ConnectorError("403")
+            else:
+                value = []
+            if isinstance(value, Exception):
+                raise value
+            return list(value)
+
+        graph = TrustGraph("tenant")
+        graph.add_principal(Principal(id="u-ada", name="Ada", kind=PrincipalKind.HUMAN))
+        with mock.patch.object(connectors, "_graph_list", side_effect=listed):
+            entra.read_directory_roles(graph, "t")
+        self.assertEqual(graph_from_dict(json.loads(json.dumps(graph_to_dict(graph)))), graph)
+        return graph, ranked(graph)[0]["standing_privileged_role:g-0"]
+
+    def test_a_role_added_yesterday_scores_the_same_inside_or_outside_pim(self) -> None:
+        _, inside = self.read(start=ago(1))
+        self.assertFalse([path for path in self.paths if "directoryAudits" in path])
+        for logs in ({"log": [added(1)]}, {"directory_log": [added(1, "Add member to role")]}):
+            graph, outside = self.read(**logs)
+            self.assertEqual(outside.score, inside.score)
+            self.assertEqual(graph.grants["g-0"].created_days_ago, 1)
+            self.assertIn("It was assigned outside PIM 1 day ago.", outside.summary)
+            self.assertIn("Check who assigned it", outside.action)
+        self.assertNotIn("outside PIM", inside.summary)
+
+    def test_a_missing_date_does_not_lower_the_score_when_the_log_was_not_read(self) -> None:
+        _, new = self.read(start=ago(1))
+        failed = ConnectorError("403")
+        graph, unread = self.read(log=failed, directory_log=failed)
+        self.assertEqual(unread.score, new.score)
+        self.assertIn(("start_unread", 14), unread.factors)
+        self.assertIn("the map could not tell when, so it is ranked as if it were new", unread.summary)
+        self.assertTrue([note for note in map_read_gaps(graph) if note.startswith("The audit log entries")])
+
+    def test_a_role_older_than_the_log_scores_as_old(self) -> None:
+        _, old = self.read(start=ago(200))
+        graph, unlisted = self.read()
+        self.assertEqual(unlisted.score, old.score)
+        self.assertIn("outside PIM, and the audit log no longer shows when", unlisted.summary)
+        self.assertNotIn("Check who", unlisted.action)
+        self.assertEqual(map_read_gaps(graph), [])
+
+    def test_only_an_event_for_this_person_and_role_counts(self) -> None:
+        pim = {"initiatedBy": {"app": {"displayName": "MS-PIM"}}}
+        for event in (
+            added(1, person="u-ben"),
+            added(1, role="other"),
+            added(1, result="failure"),
+            added(1, "Add member to role", **pim),
+        ):
+            graph, _ = self.read(log=[event])
+            self.assertIsNone(graph.grants["g-0"].created_days_ago)
+        graph, _ = self.read(log=[added(20), added(2)])
+        self.assertEqual(graph.grants["g-0"].created_days_ago, 2)
+
+    def test_two_scopes_of_one_role_are_not_guessed_apart(self) -> None:
+        graph, _ = self.read(log=[added(2)], scopes=("/", "/administrativeUnits/a1"))
+        self.assertTrue(all(grant.start_unread and grant.created_days_ago is None for grant in graph.grants.values()))
+
+    def test_a_tenant_without_pim_still_gets_dates(self) -> None:
+        graph, packet = self.read(directory_log=[added(3, "Add member to role")], pim=False)
+        self.assertEqual(graph.grants["g-0"].created_days_ago, 3)
+        self.assertNotIn("outside PIM", packet.summary)
+
+    def test_global_administrator_is_critical_on_a_live_map(self) -> None:
+        _, packet = self.read(start=ago(200))
+        self.assertIn(("sensitivity:critical", 40), packet.factors)
+
+
 if __name__ == "__main__":
     unittest.main()

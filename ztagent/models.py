@@ -206,6 +206,10 @@ class Grant:
     activation_context: str = ""
     # For an Entra role: what its definition lets the holder change. None when that was not read.
     powers: tuple[str, ...] | None = None
+    # PIM lists this Entra role assignment without a start date, because it was made outside PIM.
+    outside_pim: bool = False
+    # Neither PIM nor the audit log could say when the role was assigned, so it may be new.
+    start_unread: bool = False
 
 
 @dataclass(frozen=True)

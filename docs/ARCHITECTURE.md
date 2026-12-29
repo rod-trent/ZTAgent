@@ -44,9 +44,19 @@ An age or a last use that was not read is `None`, not zero. A path with no age i
 | --- | --- |
 | When an application was added | `createdDateTime` on the service principal. Microsoft does not document it there, so it is a separate read. If it is refused or empty, the app registration's `createdDateTime` is used |
 | When a permission was granted | `createdDateTime` on the app role assignment |
-| When an Entra role was assigned | `startDateTime` on the PIM schedule instance, because the role assignment has no date |
+| When an Entra role was assigned | `startDateTime` on the PIM schedule instance, because the role assignment has no date. For a role assigned outside PIM, the audit log |
 | When an Azure role was assigned | `createdOn` on the role assignment |
 | How old a client secret is | The oldest `startDateTime` in `passwordCredentials` on the app registration, leaving out expired secrets |
+
+PIM returns a null `startDateTime` for a role assigned outside PIM. Julien Ly found this on a lab tenant, and found the date in the audit log. When a standing role has no date, `_read_role_dates` in `entra.py` looks for "Add member to role outside of PIM (permanent)" and "Add member to role" for that person and role, and takes the latest. That read needs `AuditLog.Read.All`. Microsoft keeps the log for 7 days on a free tenant and 30 on a paid one.
+
+| What the audit log says | Score | The finding |
+| --- | --- | --- |
+| When the role was assigned | By its age, like any other role | Says how long ago it was assigned outside PIM. Within 7 days it also asks who assigned it |
+| Nothing | As an older role, because the log keeps at least 7 days | Says the log no longer shows when |
+| It was not read, or the person holds the role at two scopes | As if it were new (`start_unread`, 14 points) | Says the map could not tell when |
+
+A live read lists every Entra role as moderate. The findings about a standing role, an unguarded activation, or a way into a group score the role by what its holder can do with it, so Global Administrator is critical there.
 
 The map does not read when an application, a permission, or a role was last used. So on a tenant nothing is recommended for removal as unused, and the finding says the map has no record of the last use. Julien Ly found both halves of this by replaying responses from his tenant: ages that were never read, and a role that would have been called unused once they were.
 
@@ -77,7 +87,7 @@ An authentication context is a label, and the grant keeps it in `activation_cont
 
 A policy in report-only mode still targets the context, so PIM does not fall back to MFA and asks for nothing more. Julien Ly confirmed this on a lab tenant. `read_conditional_access` also reads who can change the groups an enabled policy names, and the map says so when it could not. It judges what a person can change about their own place in the policy, not what someone else could change for them.
 
-With `OR`, a policy counts as its weakest option. A policy scoped to a directory role does not apply through the role being activated, because the person does not hold it yet. When a group is eligible, each member is checked. Approval or MFA set in PIM keeps the grant clear whatever the context says. PIM can accept MFA from earlier in the session, and the clear list says so unless approval is required or the policy asks for a new sign-in every time.
+With `OR`, a policy counts as its weakest option. A policy scoped to a directory role does not apply through the role being activated, because the person does not hold it yet. When a group is eligible, each member is checked. Julien Ly tested three contexts on a lab tenant: one policy off, one for somebody else, and one scoped to the role being activated. The map said none of them covered the account, and it activated all three roles with a password and no MFA. Approval or MFA set in PIM keeps the grant clear whatever the context says. PIM can accept MFA from earlier in the session, and the clear list says so unless approval is required or the policy asks for a new sign-in every time.
 
 `read_directory_roles` in `entra.py` reads Entra role assignments, PIM eligibility, PIM activations, and the PIM settings for each role from Graph. A role that is both assigned and activated stays standing. A role scoped to an administrative unit is a separate resource. PIM settings for an Entra role cover the role everywhere, so the preview names every other holder. A tenant read that fails is listed in `TrustGraph.unread`, and the map says so.
 
