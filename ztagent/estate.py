@@ -86,6 +86,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 registration_owner_ids=tuple(str(owner) for owner in item.get("registration_owner_ids") or ()),
                 app_roles=tuple(str(value) for value in item.get("app_roles") or ()),
                 microsoft=bool(item.get("microsoft", False)),
+                app_id=str(item.get("app_id") or ""),
             )
         )
     for item in raw.get("resources", []):
@@ -145,6 +146,8 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 powers=None if item.get("powers") is None else tuple(str(value) for value in item["powers"]),
                 outside_pim=bool(item.get("outside_pim", False)),
                 start_unread=bool(item.get("start_unread", False)),
+                assigned_by_id=str(item.get("assigned_by_id") or ""),
+                assigned_by_name=str(item.get("assigned_by_name") or ""),
             )
         )
     return graph
@@ -193,6 +196,7 @@ def _principal(item: Principal) -> dict[str, Any]:
         "last_used_days": item.last_used_days,
         "created_days_ago": item.created_days_ago,
         "microsoft": item.microsoft,
+        "app_id": item.app_id,
         "host_resource_id": item.host_resource_id,
         "identity_scope": item.identity_scope,
         "rbac_read": item.rbac_read,
@@ -255,6 +259,8 @@ def _grant(item: Grant) -> dict[str, Any]:
         "activation_context": item.activation_context,
         "outside_pim": item.outside_pim,
         "start_unread": item.start_unread,
+        "assigned_by_id": item.assigned_by_id,
+        "assigned_by_name": item.assigned_by_name,
     }
     if item.powers is not None:
         payload["powers"] = list(item.powers)

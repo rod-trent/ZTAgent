@@ -183,6 +183,7 @@ def _read_graph() -> TrustGraph:
                 rbac_read=kind != PrincipalKind.WORKLOAD,
                 app_roles=_other_api_roles(item),
                 microsoft=str(item.get("appOwnerOrganizationId") or "").lower() in _MICROSOFT_TENANTS,
+                app_id=str(item.get("appId") or "").lower(),
             )
         )
         if kind == PrincipalKind.SERVICE_PRINCIPAL and item.get("appId"):
@@ -209,15 +210,18 @@ def _now() -> datetime:
 def days_since(value: object) -> int | None:
     """Whole days since a Graph or Azure timestamp, or None when it is missing or not a real date."""
 
+    found = read_time(value)
+    return None if found is None else max((_now() - found).days, 0)
+
+
+def read_time(value: object) -> datetime | None:
     try:
         found = datetime.fromisoformat(str(value or ""))
     except ValueError:
         return None
     if found.year < 2000:
         return None
-    if found.tzinfo is None:
-        found = found.replace(tzinfo=timezone.utc)
-    return max((_now() - found).days, 0)
+    return found if found.tzinfo else found.replace(tzinfo=timezone.utc)
 
 
 def _read_ages(graph: TrustGraph, token: str) -> None:

@@ -754,12 +754,37 @@ def _use_phrase(days: int | None) -> str:
     return f"last used {days} days ago"
 
 
+def _assigner_name(grant: Grant) -> str:
+    if grant.assigned_by_id == grant.principal_id:
+        return "the same account that holds it"
+    return grant.assigned_by_name if grant.assigned_by_id else f"{grant.assigned_by_name}, which is not on the map,"
+
+
+def _check_assigner(graph: TrustGraph, grant: Grant) -> str:
+    """What to ask first about a recent role that was assigned outside PIM."""
+
+    why = "because a role assigned outside PIM can be a sign of an attack."
+    maker = graph.principals.get(grant.assigned_by_id)
+    if maker is None:
+        if grant.assigned_by_name:
+            return f"Find out who {grant.assigned_by_name} is, {why}"
+        return f"Check who assigned it, {why}"
+    if maker.id == grant.principal_id:
+        return f"Check why {maker.name} assigned it to their own account, {why}"
+    if maker.kind in PEOPLE:
+        return f"Ask {maker.name} whether they assigned it, {why}"
+    return f"Check whether {maker.name} was meant to assign it, {why} The log names the application, not who used it."
+
+
 def _start_phrase(grant: Grant) -> str:
     """When a role was assigned, if that is missing or the role was assigned outside PIM."""
 
     where = " outside PIM" if grant.outside_pim else ""
     if grant.created_days_ago is not None:
-        return f" It was assigned{where} {_opened_phrase(grant.created_days_ago)}." if where else ""
+        if not where and not grant.assigned_by_name:
+            return ""
+        by = f" by {_assigner_name(grant)}" if grant.assigned_by_name else ""
+        return f" It was assigned{where}{by} {_opened_phrase(grant.created_days_ago)}."
     if grant.start_unread:
         return f" It was assigned{where}, and the map could not tell when, so it is ranked as if it were new."
     if where:
@@ -1551,7 +1576,7 @@ def _standing_privileged_role(
         if grant.outside_pim and (
             grant.start_unread or (grant.created_days_ago is not None and grant.created_days_ago <= DRIFT_DAYS)
         ):
-            action = f"Check who assigned it, because a role assigned outside PIM can be a sign of an attack. {action}"
+            action = f"{_check_assigner(graph, grant)} {action}"
         evidence = {}
     return _hit(
         rule_id="standing_privileged_role",
@@ -1602,7 +1627,8 @@ def _unguarded_activation(
         scope="grant",
         disposition=Disposition.APPROVE,
         title=title,
-        summary=f"{principal.name} {held} {grant.permission}. {activation_sentence(graph, grant)}".strip(),
+        summary=f"{principal.name} {held} {grant.permission}. {activation_sentence(graph, grant)}".strip()
+        + (_start_phrase(grant) if grant.assigned_by_name else ""),
         action=f"{fix}.{also}",
         impact=_grant_impact(principal, grant, resource),
         rollback=f"Restore the earlier PIM activation settings for {grant.permission}.",

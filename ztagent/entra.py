@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import urllib.parse
 from dataclasses import replace
+from datetime import timedelta
 
 from ztagent import connectors
 from ztagent.azure import activation_policy, policy_rules
@@ -50,7 +51,10 @@ ELIGIBLE_UNREAD = "Entra PIM eligible assignments"
 ACTIVATIONS_UNREAD = "Entra PIM activations"
 ROLE_DATES_UNREAD = "The audit log entries that say when some Entra roles were assigned"
 # PIM logs the first one, and the directory logs the second even without PIM.
+PIM_REQUESTS_UNREAD = "The PIM requests that say who assigned some Entra roles"
 _ROLE_ADDED = ("Add member to role outside of PIM (permanent)", "Add member to role")
+# Julien Ly saw the PIM event within a minute of the assignment.
+_SAME_CHANGE = timedelta(minutes=10)
 GROUP_ELIGIBLE_UNREAD = "the eligible members and owners"
 GROUP_OWNERS_UNREAD = "the owners"
 GROUP_APP_MEMBERS_UNREAD = "the application members"
@@ -97,6 +101,7 @@ def read_directory_roles(graph: TrustGraph, token: str) -> None:
     except ConnectorError:
         _unread(graph, ACTIVATIONS_UNREAD)
     _read_role_dates(graph, token)
+    _read_pim_assigners(graph, token)
     _read_role_settings(graph, token)
     _read_role_scopes(graph, token)
 
@@ -216,7 +221,7 @@ def mark_role_activations(graph: TrustGraph, instances: list[dict]) -> None:
 
 
 def _read_role_dates(graph: TrustGraph, token: str) -> None:
-    """Find in the audit log when a role that has no date was assigned.
+    """Find in the audit log when a role that has no date was assigned, and who assigned it.
 
     The log keeps 7 days on a free tenant and 30 on a paid one. A role it does not
     show was assigned before that. If the log was not read, the role may be new.
@@ -237,20 +242,93 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
         except ConnectorError:
             complete = False
     for (principal_id, role_id), grants in undated.items():
-        ages = [
-            age
+        found = [
+            (when, event)
             for event in events
             if _adds_role(event, principal_id, role_id, grants[0])
-            and (age := connectors.days_since(event.get("activityDateTime"))) is not None
+            and (when := connectors.read_time(event.get("activityDateTime"))) is not None
         ]
         for grant in grants:
-            if ages and len(grants) == 1:
-                graph.grants[grant.id] = replace(grant, created_days_ago=min(ages))
-            elif ages or not complete:
+            if found and len(grants) == 1:
+                latest = max(when for when, _ in found)
+                by_id, by_name = _assigner(graph, [event for when, event in found if latest - when <= _SAME_CHANGE])
+                graph.grants[grant.id] = replace(
+                    grant,
+                    created_days_ago=connectors.days_since(latest.isoformat()),
+                    assigned_by_id=by_id,
+                    assigned_by_name=by_name,
+                )
+            elif found or not complete:
                 # The log does not say which scope it was, so two assignments of one role cannot be told apart.
                 graph.grants[grant.id] = replace(grant, start_unread=True)
     if not complete:
         _unread(graph, ROLE_DATES_UNREAD)
+
+
+def _assigner(graph: TrustGraph, events: list[dict]) -> tuple[str, str]:
+    """Who made the change, as a map id and a name. PIM and the directory can each log the same change.
+
+    The directory made the change, so its event is asked first.
+    """
+
+    named = ("", "")
+    for event in sorted(events, key=lambda item: item.get("activityDisplayName") != _ROLE_ADDED[1]):
+        starter = event.get("initiatedBy")
+        found = _identity(graph, starter if isinstance(starter, dict) else {})
+        if found[0]:
+            return found
+        named = named if named[1] else found
+    return named
+
+
+def _identity(graph: TrustGraph, raw: dict) -> tuple[str, str]:
+    """Match an identity to the map by id. Anyone can choose a display name, so a name alone is not a match."""
+
+    user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+    app = raw.get("app") or raw.get("application")
+    app = app if isinstance(app, dict) else {}
+    ids = {str(value).lower() for value in (user.get("id"), app.get("servicePrincipalId"), app.get("id")) if value}
+    app_ids = {str(value).lower() for value in (app.get("appId"), app.get("id")) if value}
+    for principal in graph.principals.values():
+        if principal.id.lower() in ids or (principal.app_id and principal.app_id in app_ids):
+            return principal.id, principal.name
+    names = (user.get("displayName"), user.get("userPrincipalName"), app.get("displayName"), user.get("id"), app.get("appId"))
+    return "", next((str(name) for name in names if name), "")
+
+
+def _read_pim_assigners(graph: TrustGraph, token: str) -> None:
+    """Find who assigned a role through PIM. PIM keeps the request, with the person or application that made it."""
+
+    if ACTIVATIONS_UNREAD in graph.unread:
+        return
+    for kind, wanted in (("roleAssignmentScheduleRequests", ""), ("roleEligibilityScheduleRequests", "eligible")):
+        grants = {
+            (grant.principal_id, grant.resource_id): grant
+            for grant in graph.grants.values()
+            if grant.mechanism == Mechanism.DIRECTORY_ROLE
+            and grant.pim == wanted
+            and not grant.outside_pim
+            and grant.created_days_ago is not None
+        }
+        if not grants:
+            continue
+        try:
+            requests = connectors._graph_list(token, f"{_ROLES}/{kind}")
+        except ConnectorError:
+            _unread(graph, PIM_REQUESTS_UNREAD)
+            continue
+        dated = [(when, item) for item in requests if (when := connectors.read_time(item.get("createdDateTime")))]
+        for _, item in sorted(dated, key=lambda pair: pair[0]):
+            if str(item.get("action") or "").lower() != "adminassign":
+                continue
+            if str(item.get("status") or "").lower() in {"failed", "denied", "canceled", "revoked"}:
+                continue
+            role = entra_role_resource(str(item.get("roleDefinitionId") or ""), str(item.get("directoryScopeId") or "/"))
+            grant = grants.get((str(item.get("principalId") or ""), role))
+            maker = item.get("createdBy")
+            if grant is not None:
+                by_id, by_name = _identity(graph, maker if isinstance(maker, dict) else {})
+                graph.grants[grant.id] = replace(grant, assigned_by_id=by_id, assigned_by_name=by_name)
 
 
 def _adds_role(event: dict, principal_id: str, role_id: str, grant: Grant) -> bool:

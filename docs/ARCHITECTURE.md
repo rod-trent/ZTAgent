@@ -56,6 +56,10 @@ PIM returns a null `startDateTime` for a role assigned outside PIM. Julien Ly fo
 | Nothing | As an older role, because the log keeps at least 7 days | Says the log no longer shows when |
 | It was not read, or the person holds the role at two scopes | As if it were new (`start_unread`, 14 points) | Says the map could not tell when |
 
+Julien Ly replayed a real event from his lab tenant, and either activity was enough to find the date.
+
+The same event says who assigned the role, in `initiatedBy`. For a role assigned through PIM, `createdBy` on the PIM request says it. The map matches them by object ID or `appId`, never by display name, because anyone can choose a name. A finding about a role names who gave it and lists the findings about them in `related_findings`: what they hold, and who can sign in as them. Those findings point back, and say that removing the path does not take the role back. The score does not change. When an application gave the role, the log names the application and not the person who used it, and the finding says so.
+
 A live read lists every Entra role as moderate. The findings about a standing role, an unguarded activation, or a way into a group score the role by what its holder can do with it, so Global Administrator is critical there.
 
 The map does not read when an application, a permission, or a role was last used. So on a tenant nothing is recommended for removal as unused, and the finding says the map has no record of the last use. Julien Ly found both halves of this by replaying responses from his tenant: ages that were never read, and a role that would have been called unused once they were.

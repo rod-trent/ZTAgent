@@ -117,6 +117,8 @@ class Principal:
     app_roles: tuple[str, ...] = ()
     # Microsoft publishes the application and answers for it, so it needs no owner in this tenant.
     microsoft: bool = False
+    # For an application: the appId that its sign-ins and the audit log use.
+    app_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,9 @@ class Grant:
     outside_pim: bool = False
     # Neither PIM nor the audit log could say when the role was assigned, so it may be new.
     start_unread: bool = False
+    # Who assigned the role, from the audit log or the PIM request. The id is empty when they are not on the map.
+    assigned_by_id: str = ""
+    assigned_by_name: str = ""
 
 
 @dataclass(frozen=True)

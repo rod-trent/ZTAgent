@@ -287,5 +287,94 @@ class OutsidePimTests(unittest.TestCase):
         self.assertIn(("sensitivity:critical", 40), packet.factors)
 
 
+class AssignerTests(unittest.TestCase):
+    """Julien Ly's case: Ben owns Legacy Sync, which can assign any role, and yesterday it gave Ada one."""
+
+    ADA = "standing_privileged_role:g-0"
+    BEN = "owner_can_add_credential:u-ben:sp-legacy"
+    LEGACY = "permission_to_role:g-perm"
+
+    def read(self, by, start=None, requests=(), pim=""):
+        role = {"id": "g-0", "principalId": "u-ada", "roleDefinitionId": GLOBAL_ADMIN, "directoryScopeId": "/"}
+        event = added(1, "Add member to role", initiatedBy=by)
+
+        def listed(_token, path, version="v1.0"):
+            if "directoryAudits" in path:
+                return [] if "outside" in path else [event]
+            if "/roleDefinitions" in path:
+                return [{"id": GLOBAL_ADMIN, "displayName": "Global Administrator"}]
+            if "/roleAssignments?" in path:
+                return [] if pim else [role]
+            if "/roleEligibilityScheduleInstances" in path:
+                return [{**role, "startDateTime": start}] if pim else []
+            if "/roleAssignmentScheduleInstances" in path:
+                return [] if pim else [{**role, "assignmentType": "Assigned", "startDateTime": start}]
+            if "ScheduleRequests" in path:
+                if isinstance(requests, Exception):
+                    raise requests
+                return [{**role, **item} for item in requests] if ("Eligibility" in path) == bool(pim) else []
+            return []
+
+        graph = TrustGraph("tenant")
+        for person in ("ada", "ben"):
+            graph.add_principal(Principal(id=f"u-{person}", name=person.title(), kind=PrincipalKind.HUMAN))
+        graph.add_principal(
+            Principal(id="sp-legacy", name="Legacy Sync", kind=PrincipalKind.SERVICE_PRINCIPAL, owner_id="u-ben", app_id="app-legacy")
+        )
+        graph.add_resource(Resource("graph", "Microsoft Graph", ResourceKind.APP, Sensitivity.MODERATE))
+        graph.add_grant(
+            Grant("g-perm", "sp-legacy", "graph", "RoleManagement.ReadWrite.Directory", Mechanism.OAUTH_CONSENT, True, 200)
+        )
+        with mock.patch.object(connectors, "_graph_list", side_effect=listed):
+            entra.read_directory_roles(graph, "t")
+        self.assertEqual(graph_from_dict(json.loads(json.dumps(graph_to_dict(graph)))), graph)
+        return graph, ranked(graph)[0]
+
+    def test_an_application_that_gave_a_role_is_linked_both_ways(self) -> None:
+        _, plain = self.read({})
+        for app in ({"servicePrincipalId": "sp-legacy"}, {"appId": "APP-LEGACY", "displayName": "Old name"}):
+            _, packets = self.read({"app": app})
+            ada, ben, legacy = (packets[item] for item in (self.ADA, self.BEN, self.LEGACY))
+            self.assertEqual((ada.score, ben.score, legacy.score), tuple(plain[item].score for item in (self.ADA, self.BEN, self.LEGACY)))
+            self.assertIn("It was assigned outside PIM by Legacy Sync 1 day ago. Ben has a way to sign in as Legacy Sync.", ada.summary)
+            self.assertIn("Check whether Legacy Sync was meant to assign it", ada.action)
+            self.assertIn("not who used it", ada.action)
+            self.assertEqual(ada.evidence["related_findings"], f"{self.BEN},{self.LEGACY}")
+            for packet in (ben, legacy):
+                self.assertIn("Legacy Sync already gave Ada Global Administrator. This fix does not take that back.", packet.summary)
+                self.assertEqual(packet.evidence["related_findings"], self.ADA)
+
+    def test_each_assigner_reads_differently(self) -> None:
+        _, by_ben = self.read({"user": {"id": "u-ben", "displayName": "Ben"}})
+        self.assertIn("Ask Ben whether they assigned it", by_ben[self.ADA].action)
+        self.assertNotIn("related_findings", by_ben[self.ADA].evidence)
+        _, by_self = self.read({"user": {"id": "u-ada"}})
+        self.assertIn("by the same account that holds it", by_self[self.ADA].summary)
+        self.assertIn("to their own account", by_self[self.ADA].action)
+        _, unknown = self.read({})
+        self.assertIn("Check who assigned it", unknown[self.ADA].action)
+
+    def test_a_matching_name_is_not_a_match(self) -> None:
+        graph, packets = self.read({"app": {"appId": "other", "displayName": "Legacy Sync"}})
+        self.assertEqual(graph.grants["g-0"].assigned_by_id, "")
+        self.assertIn("by Legacy Sync, which is not on the map, 1 day ago", packets[self.ADA].summary)
+        self.assertNotIn("related_findings", packets[self.LEGACY].evidence)
+
+    def test_a_role_given_through_pim_names_who_asked(self) -> None:
+        maker = {"createdBy": {"application": {"id": "app-legacy"}}, "action": "adminAssign", "status": "Provisioned"}
+        requests = [
+            {**maker, "createdDateTime": ago(2)},
+            {"createdBy": {"user": {"id": "u-ben"}}, "action": "adminAssign", "status": "Denied", "createdDateTime": ago(1)},
+            {"createdBy": {"user": {"id": "u-ada"}}, "action": "selfActivate", "createdDateTime": ago(0)},
+        ]
+        _, packets = self.read({}, start=ago(2), requests=requests)
+        self.assertIn("It was assigned by Legacy Sync 2 days ago.", packets[self.ADA].summary)
+        self.assertIn(self.LEGACY, packets[self.ADA].evidence["related_findings"])
+        _, packets = self.read({}, start=ago(2), requests=requests, pim="eligible")
+        self.assertIn("It was assigned by Legacy Sync 2 days ago.", packets["unguarded_activation:g-0"].summary)
+        graph, _ = self.read({}, start=ago(2), requests=ConnectorError("403"))
+        self.assertTrue([note for note in map_read_gaps(graph) if note.startswith("The PIM requests that say who")])
+
+
 if __name__ == "__main__":
     unittest.main()

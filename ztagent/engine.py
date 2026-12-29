@@ -43,6 +43,9 @@ _REPLAYABLE_MECHANISMS = frozenset(
         Mechanism.DELEGATED_USER,
     }
 )
+# Findings about someone who holds a role, and findings about someone who can hand one out.
+_HOLDS_ROLE = frozenset({"standing_privileged_role", "unguarded_activation"})
+_GIVES_ROLES = _HOLDS_ROLE | {"permission_to_role"}
 _SENSITIVE = frozenset({Sensitivity.HIGH, Sensitivity.CRITICAL})
 
 
@@ -139,8 +142,82 @@ def rank(graph: TrustGraph) -> tuple[DecisionPacket, ...]:
 
     with unchanged(graph):
         return remembered(
-            graph, "rank", lambda: tuple(sorted((_packet(graph, hit) for hit in evaluate(graph)), key=_sort_key))
+            graph,
+            "rank",
+            lambda: tuple(sorted(_with_assigners(graph, [_packet(graph, hit) for hit in evaluate(graph)]), key=_sort_key)),
         )
+
+
+def _with_assigners(graph: TrustGraph, packets: list[DecisionPacket]) -> list[DecisionPacket]:
+    """Link a role someone was given to the findings about whoever gave it.
+
+    Those findings say what an identity could do. The audit log or the PIM request says that it did.
+    """
+
+    given: dict[str, list[Grant]] = {}
+    for grant in graph.grants.values():
+        if grant.assigned_by_id in graph.principals and grant.assigned_by_id != grant.principal_id:
+            given.setdefault(grant.assigned_by_id, []).append(grant)
+    if not given:
+        return packets
+    # The findings that lead to each identity that gave a role: what it holds, and who can sign in as it.
+    leads: dict[str, list[DecisionPacket]] = {maker_id: [] for maker_id in given}
+    for packet in packets:
+        makers: set[str] = set()
+        if packet.rule_id in _GIVES_ROLES:
+            makers.add(packet.principal_id)
+        elif packet.rule_id == "owner_can_add_credential":
+            makers.add(packet.evidence.get("owned_id", ""))
+        elif packet.rule_id in {"managed_identity_use", "managed_identity_attach"}:
+            makers.add(packet.evidence.get("identity_id", ""))
+        elif packet.rule_id in {"permission_to_credentials", "permission_to_users"}:
+            reached = graph.grants.get(packet.evidence.get("reached_grant_id", ""))
+            if reached is not None:
+                makers.add(reached.principal_id)
+        for maker_id in makers & given.keys():
+            leads[maker_id].append(packet)
+    links: dict[str, set[str]] = {}
+    summaries: dict[str, str] = {}
+    for maker_id, grants in given.items():
+        maker = graph.principal(maker_id).name
+        for packet in packets:
+            if packet.rule_id not in _HOLDS_ROLE or packet.grant_id not in {grant.id for grant in grants}:
+                continue
+            for lead in leads[maker_id]:
+                if lead.id == packet.id:
+                    continue
+                links.setdefault(packet.id, set()).add(lead.id)
+                links.setdefault(lead.id, set()).add(packet.id)
+            others = sorted({graph.principal(lead.principal_id).name for lead in leads[maker_id] if lead.principal_id != maker_id})
+            if others:
+                verb = "has a way" if len(others) == 1 else "have a way"
+                summaries[packet.id] = f" {_names(others)} {verb} to sign in as {maker}."
+        shown = {packet.grant_id for packet in packets if packet.rule_id in _HOLDS_ROLE}
+        gave = [
+            f"{graph.principal(grant.principal_id).name} {grant.permission}"
+            for grant in sorted(grants, key=lambda item: (item.created_days_ago or 0, item.id))
+            if grant.id in shown
+        ]
+        for lead in leads[maker_id]:
+            if gave:
+                summaries[lead.id] = summaries.get(lead.id, "") + (
+                    f" {maker} already gave {_names(gave)}. This fix does not take that back."
+                )
+    return [
+        replace(
+            packet,
+            summary=packet.summary + summaries.get(packet.id, ""),
+            evidence=packet.evidence
+            if packet.id not in links
+            else {**packet.evidence, "related_findings": ",".join(sorted(links[packet.id]))},
+        )
+        for packet in packets
+    ]
+
+
+def _names(items: list[str]) -> str:
+    shown = items[:3] + ([f"{len(items) - 3} more"] if len(items) > 3 else [])
+    return shown[0] if len(shown) == 1 else f"{', '.join(shown[:-1])} and {shown[-1]}"
 
 
 def ai_reachable(principal: Principal, grant: Grant | None, resource: Resource | None) -> bool:
@@ -301,6 +378,10 @@ def _evidence(hit: RuleHit) -> dict[str, str]:
             data["outside_pim"] = "true"
         if grant.start_unread:
             data["start_unread"] = "true"
+        if grant.assigned_by_id:
+            data["assigned_by_id"] = grant.assigned_by_id
+        if grant.assigned_by_name:
+            data["assigned_by_name"] = grant.assigned_by_name
         if grant.last_used_days is not None:
             data["last_used_days"] = str(grant.last_used_days)
         if grant.exception is not None:
