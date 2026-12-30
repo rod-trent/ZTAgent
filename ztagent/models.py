@@ -212,9 +212,11 @@ class Grant:
     outside_pim: bool = False
     # Neither PIM nor the audit log could say when the role was assigned, so it may be new.
     start_unread: bool = False
-    # Who assigned the role, from the audit log or the PIM request. The id is empty when they are not on the map.
+    # Who assigned the role, from the audit log. The id is empty when they are not on the map.
     assigned_by_id: str = ""
     assigned_by_name: str = ""
+    # The role is recent enough to be in the audit log, and the map could not tell who assigned it.
+    assigner_unread: bool = False
 
 
 @dataclass(frozen=True)

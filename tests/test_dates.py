@@ -7,6 +7,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
+from urllib.parse import unquote
 
 from test_groups import ranked
 
@@ -234,7 +235,7 @@ class OutsidePimTests(unittest.TestCase):
 
     def test_a_role_added_yesterday_scores_the_same_inside_or_outside_pim(self) -> None:
         _, inside = self.read(start=ago(1))
-        self.assertFalse([path for path in self.paths if "directoryAudits" in path])
+        self.assertFalse([path for path in self.paths if "directoryAudits" in path and "in%20PIM" not in path])
         for logs in ({"log": [added(1)]}, {"directory_log": [added(1, "Add member to role")]}):
             graph, outside = self.read(**logs)
             self.assertEqual(outside.score, inside.score)
@@ -294,13 +295,19 @@ class AssignerTests(unittest.TestCase):
     BEN = "owner_can_add_credential:u-ben:sp-legacy"
     LEGACY = "permission_to_role:g-perm"
 
-    def read(self, by, start=None, requests=(), pim=""):
+    def read(self, by, start=None, log=(), pim=""):
         role = {"id": "g-0", "principalId": "u-ada", "roleDefinitionId": GLOBAL_ADMIN, "directoryScopeId": "/"}
         event = added(1, "Add member to role", initiatedBy=by)
+        self.asked = []
 
         def listed(_token, path, version="v1.0"):
+            self.assertNotIn("ScheduleRequests", path)
             if "directoryAudits" in path:
-                return [] if "outside" in path else [event]
+                asked = unquote(path).split("'")[1]
+                self.asked.append(asked)
+                if isinstance(log, Exception):
+                    raise log
+                return [item for item in (event, *log) if item["activityDisplayName"] == asked]
             if "/roleDefinitions" in path:
                 return [{"id": GLOBAL_ADMIN, "displayName": "Global Administrator"}]
             if "/roleAssignments?" in path:
@@ -309,10 +316,6 @@ class AssignerTests(unittest.TestCase):
                 return [{**role, "startDateTime": start}] if pim else []
             if "/roleAssignmentScheduleInstances" in path:
                 return [] if pim else [{**role, "assignmentType": "Assigned", "startDateTime": start}]
-            if "ScheduleRequests" in path:
-                if isinstance(requests, Exception):
-                    raise requests
-                return [{**role, **item} for item in requests] if ("Eligibility" in path) == bool(pim) else []
             return []
 
         graph = TrustGraph("tenant")
@@ -360,20 +363,39 @@ class AssignerTests(unittest.TestCase):
         self.assertIn("by Legacy Sync, which is not on the map, 1 day ago", packets[self.ADA].summary)
         self.assertNotIn("related_findings", packets[self.LEGACY].evidence)
 
-    def test_a_role_given_through_pim_names_who_asked(self) -> None:
-        maker = {"createdBy": {"application": {"id": "app-legacy"}}, "action": "adminAssign", "status": "Provisioned"}
-        requests = [
-            {**maker, "createdDateTime": ago(2)},
-            {"createdBy": {"user": {"id": "u-ben"}}, "action": "adminAssign", "status": "Denied", "createdDateTime": ago(1)},
-            {"createdBy": {"user": {"id": "u-ada"}}, "action": "selfActivate", "createdDateTime": ago(0)},
-        ]
-        _, packets = self.read({}, start=ago(2), requests=requests)
-        self.assertIn("It was assigned by Legacy Sync 2 days ago.", packets[self.ADA].summary)
-        self.assertIn(self.LEGACY, packets[self.ADA].evidence["related_findings"])
-        _, packets = self.read({}, start=ago(2), requests=requests, pim="eligible")
-        self.assertIn("It was assigned by Legacy Sync 2 days ago.", packets["unguarded_activation:g-0"].summary)
-        graph, _ = self.read({}, start=ago(2), requests=ConnectorError("403"))
-        self.assertTrue([note for note in map_read_gaps(graph) if note.startswith("The PIM requests that say who")])
+    def test_a_role_given_through_pim_names_who_gave_it(self) -> None:
+        """Julien Ly's four real events were two eligible and two active ones."""
+
+        legacy, ben = {"app": {"appId": "app-legacy"}}, {"user": {"id": "u-ben"}}
+        for pim, words, finding in (("", "member", self.ADA), ("eligible", "eligible member", "unguarded_activation:g-0")):
+            for length in ("permanent", "timebound"):
+                activity = f"Add {words} to role in PIM completed ({length})"
+                log = [self.event(activity, 2, legacy), self.event(activity, 9, ben), self.event(activity, 1, ben, result="failure")]
+                _, packets = self.read({}, start=ago(2), log=log, pim=pim)
+                self.assertIn("It was assigned by Legacy Sync 2 days ago.", packets[finding].summary)
+                self.assertIn(self.LEGACY, packets[finding].evidence["related_findings"])
+                self.assertIn(activity, self.asked)
+
+    def event(self, activity, days, by, **extra):
+        targets = [{"id": GLOBAL_ADMIN, "type": "Role"}, {"id": "u-ada", "type": "User"}]
+        return {**added(days, activity, initiatedBy=by), "targetResources": targets, **extra}
+
+    def test_an_empty_answer_is_not_silent(self) -> None:
+        for pim, finding in (("", self.ADA), ("eligible", "unguarded_activation:g-0")):
+            graph, packets = self.read({}, start=ago(2), pim=pim)
+            self.assertIn("It was assigned 2 days ago. The map could not tell who assigned it.", packets[finding].summary)
+            self.assertEqual(packets[finding].evidence["assigner_unread"], "true")
+            self.assertFalse([note for note in map_read_gaps(graph) if "audit log" in note])
+            graph, packets = self.read({}, start=ago(2), log=ConnectorError("403"), pim=pim)
+            self.assertIn("could not tell who", packets[finding].summary)
+            self.assertTrue([note for note in map_read_gaps(graph) if "who assigned some Entra roles through PIM" in note])
+        _, packets = self.read({})
+        self.assertIn("could not tell who", packets[self.ADA].summary)
+
+    def test_a_role_older_than_the_log_is_not_looked_up(self) -> None:
+        _, packets = self.read({}, start=ago(200))
+        self.assertEqual(self.asked, [])
+        self.assertNotIn("could not tell who", packets[self.ADA].summary)
 
 
 if __name__ == "__main__":

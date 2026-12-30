@@ -781,10 +781,11 @@ def _start_phrase(grant: Grant) -> str:
 
     where = " outside PIM" if grant.outside_pim else ""
     if grant.created_days_ago is not None:
-        if not where and not grant.assigned_by_name:
+        if not where and not grant.assigned_by_name and not grant.assigner_unread:
             return ""
         by = f" by {_assigner_name(grant)}" if grant.assigned_by_name else ""
-        return f" It was assigned{where}{by} {_opened_phrase(grant.created_days_ago)}."
+        unknown = " The map could not tell who assigned it." if grant.assigner_unread else ""
+        return f" It was assigned{where}{by} {_opened_phrase(grant.created_days_ago)}.{unknown}"
     if grant.start_unread:
         return f" It was assigned{where}, and the map could not tell when, so it is ranked as if it were new."
     if where:
@@ -1628,7 +1629,7 @@ def _unguarded_activation(
         disposition=Disposition.APPROVE,
         title=title,
         summary=f"{principal.name} {held} {grant.permission}. {activation_sentence(graph, grant)}".strip()
-        + (_start_phrase(grant) if grant.assigned_by_name else ""),
+        + (_start_phrase(grant) if grant.assigned_by_name or grant.assigner_unread else ""),
         action=f"{fix}.{also}",
         impact=_grant_impact(principal, grant, resource),
         rollback=f"Restore the earlier PIM activation settings for {grant.permission}.",

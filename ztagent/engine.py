@@ -151,7 +151,7 @@ def rank(graph: TrustGraph) -> tuple[DecisionPacket, ...]:
 def _with_assigners(graph: TrustGraph, packets: list[DecisionPacket]) -> list[DecisionPacket]:
     """Link a role someone was given to the findings about whoever gave it.
 
-    Those findings say what an identity could do. The audit log or the PIM request says that it did.
+    Those findings say what an identity could do. The audit log says that it did.
     """
 
     given: dict[str, list[Grant]] = {}
@@ -382,6 +382,8 @@ def _evidence(hit: RuleHit) -> dict[str, str]:
             data["assigned_by_id"] = grant.assigned_by_id
         if grant.assigned_by_name:
             data["assigned_by_name"] = grant.assigned_by_name
+        if grant.assigner_unread:
+            data["assigner_unread"] = "true"
         if grant.last_used_days is not None:
             data["last_used_days"] = str(grant.last_used_days)
         if grant.exception is not None:

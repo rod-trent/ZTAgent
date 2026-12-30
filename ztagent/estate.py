@@ -148,6 +148,7 @@ def graph_from_dict(raw: dict[str, Any]) -> TrustGraph:
                 start_unread=bool(item.get("start_unread", False)),
                 assigned_by_id=str(item.get("assigned_by_id") or ""),
                 assigned_by_name=str(item.get("assigned_by_name") or ""),
+                assigner_unread=bool(item.get("assigner_unread", False)),
             )
         )
     return graph
@@ -261,6 +262,7 @@ def _grant(item: Grant) -> dict[str, Any]:
         "start_unread": item.start_unread,
         "assigned_by_id": item.assigned_by_id,
         "assigned_by_name": item.assigned_by_name,
+        "assigner_unread": item.assigner_unread,
     }
     if item.powers is not None:
         payload["powers"] = list(item.powers)
