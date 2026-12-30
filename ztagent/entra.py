@@ -53,6 +53,8 @@ ROLE_DATES_UNREAD = "The audit log entries that say when some Entra roles were a
 ROLE_ASSIGNERS_UNREAD = "The audit log entries that say who assigned some Entra roles through PIM"
 # PIM logs the first one, and the directory logs the second even without PIM.
 _ROLE_ADDED = ("Add member to role outside of PIM (permanent)", "Add member to role")
+# The directory logs a removal, and PIM logs one made there.
+_ROLE_REMOVED = ("Remove member from role", "Remove member from role in PIM completed (permanent)")
 # What PIM logs when someone assigns a role through it, by the kind of assignment.
 _PIM_ADDED = {
     "": ("Add member to role in PIM completed (permanent)", "Add member to role in PIM completed (timebound)"),
@@ -65,6 +67,8 @@ _PIM_ADDED = {
 LOG_DAYS = 30
 # Julien Ly saw the PIM event within a minute of the assignment.
 _SAME_CHANGE = timedelta(minutes=10)
+# He measured less than a tenth of a second between PIM's start date and the event, on four assignments.
+_SAME_START = timedelta(minutes=1)
 GROUP_ELIGIBLE_UNREAD = "the eligible members and owners"
 GROUP_OWNERS_UNREAD = "the owners"
 GROUP_APP_MEMBERS_UNREAD = "the application members"
@@ -217,16 +221,16 @@ def mark_role_activations(graph: TrustGraph, instances: list[dict]) -> None:
         if kind(item) == "activated" and key(item) not in assigned
     }
     # A role assignment has no date of its own. PIM lists when each assigned one started, except one made outside PIM.
-    ages = {key(item): connectors.days_since(item.get("startDateTime")) for item in instances if kind(item) == "assigned"}
+    starts = {key(item): str(item.get("startDateTime") or "") for item in instances if kind(item) == "assigned"}
     for grant in list(graph.grants.values()):
         found = (grant.principal_id, grant.resource_id)
         if grant.mechanism != Mechanism.DIRECTORY_ROLE or not grant.standing:
             continue
         if found in ends:
             graph.grants[grant.id] = replace(grant, standing=False, pim="activated", ends=ends[found])
-        elif ages.get(found) is not None:
-            graph.grants[grant.id] = replace(grant, created_days_ago=ages[found])
-        elif found in ages:
+        elif (age := connectors.days_since(starts.get(found))) is not None:
+            graph.grants[grant.id] = replace(grant, created_days_ago=age, starts=starts[found])
+        elif found in starts:
             graph.grants[grant.id] = replace(grant, outside_pim=True)
 
 
@@ -234,7 +238,8 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
     """Find in the audit log when a role that has no date was assigned, and who assigned it.
 
     The log keeps 7 days on a free tenant and 30 on a paid one. A role it does not
-    show was assigned before that. If the log was not read, the role may be new.
+    show was assigned before that, or minutes ago. If the log was not read, the role may be new.
+    The same role can be given, removed, and given again, so only what follows the last removal counts.
     """
 
     undated: dict[tuple[str, str], list[Grant]] = {}
@@ -244,6 +249,8 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
     if not undated:
         return
     events, complete = _role_events(token, _ROLE_ADDED)
+    removals, removals_read = _role_events(token, _ROLE_REMOVED)
+    complete = complete and removals_read
     for (principal_id, role_id), grants in undated.items():
         found = [
             (when, event)
@@ -251,8 +258,16 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
             if _adds_role(event, principal_id, role_id, grants[0])
             and (when := connectors.read_time(event.get("activityDateTime"))) is not None
         ]
+        gone = [
+            when
+            for event in removals
+            if _adds_role(event, principal_id, role_id, grants[0])
+            and (when := connectors.read_time(event.get("activityDateTime"))) is not None
+        ]
+        if gone:
+            found = [(when, event) for when, event in found if when > max(gone)]
         for grant in grants:
-            if found and len(grants) == 1:
+            if found and len(grants) == 1 and removals_read:
                 latest = max(when for when, _ in found)
                 by_id, by_name = _assigner(graph, [event for when, event in found if latest - when <= _SAME_CHANGE])
                 graph.grants[grant.id] = replace(
@@ -262,8 +277,9 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
                     assigned_by_name=by_name,
                     assigner_unread=not by_name,
                 )
-            elif found or not complete:
+            elif found or gone or not complete:
                 # The log does not say which scope it was, so two assignments of one role cannot be told apart.
+                # A role held after its last removal was given again, and that event has not arrived.
                 graph.grants[grant.id] = replace(grant, start_unread=True)
     if not complete:
         _unread(graph, ROLE_DATES_UNREAD)
@@ -272,11 +288,12 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
 def _assigner(graph: TrustGraph, events: list[dict]) -> tuple[str, str]:
     """Who made the change, as a map id and a name. PIM and the directory can each log the same change.
 
-    The directory made the change, so its event is asked first.
+    The directory made the change, so its event is asked first, starting with the latest.
     """
 
     named = ("", "")
-    for event in sorted(events, key=lambda item: item.get("activityDisplayName") != _ROLE_ADDED[1]):
+    latest = sorted(events, key=lambda item: str(item.get("activityDateTime") or ""), reverse=True)
+    for event in sorted(latest, key=lambda item: item.get("activityDisplayName") != _ROLE_ADDED[1]):
         starter = event.get("initiatedBy")
         found = _identity(graph, starter if isinstance(starter, dict) else {})
         if found[0]:
@@ -304,6 +321,9 @@ def _read_pim_assigners(graph: TrustGraph, token: str) -> None:
 
     PIM's own request lists would say it too. Reading them needs a write permission, and without it
     Graph returns an empty list instead of an error, so the map does not use them.
+
+    PIM shows a new assignment minutes before its event reaches the log. An event counts only when its
+    time matches the start, so an earlier assignment of the same role is not taken for this one.
     """
 
     complete = True
@@ -331,11 +351,18 @@ def _read_pim_assigners(graph: TrustGraph, token: str) -> None:
                 if _adds_role(event, principal_id, role_id, grants[0])
                 and (when := connectors.read_time(event.get("activityDateTime"))) is not None
             ]
-            by_id, by_name = "", ""
-            if found and len(grants) == 1:
-                by_id, by_name = _assigner(graph, [max(found, key=lambda pair: pair[0])[1]])
+            starts = {grant.id: connectors.read_time(grant.starts) for grant in grants}
             for grant in grants:
                 if grant.created_days_ago <= LOG_DAYS:
+                    by_id, by_name = "", ""
+                    start = starts[grant.id]
+                    near = [(abs(when - start), event) for when, event in found if start and abs(when - start) <= _SAME_START]
+                    # The log does not say which scope it was, so two that started together cannot be told apart.
+                    twins = [
+                        other for key, other in starts.items() if key != grant.id and start and other and abs(other - start) <= 2 * _SAME_START
+                    ]
+                    if near and not twins:
+                        by_id, by_name = _assigner(graph, [min(near, key=lambda pair: pair[0])[1]])
                     graph.grants[grant.id] = replace(
                         grant, assigned_by_id=by_id, assigned_by_name=by_name, assigner_unread=not by_name
                     )
@@ -358,7 +385,7 @@ def _role_events(token: str, activities: tuple[str, ...]) -> tuple[list[dict], b
 
 
 def _adds_role(event: dict, principal_id: str, role_id: str, grant: Grant) -> bool:
-    """True when an audit event gave this principal this role."""
+    """True when an audit event gave this principal this role, or took it away."""
 
     if str(event.get("result") or "success").lower() != "success":
         return False
@@ -377,7 +404,8 @@ def _adds_role(event: dict, principal_id: str, role_id: str, grant: Grant) -> bo
             named.add(str(target.get("displayName") or ""))
         for change in target.get("modifiedProperties") or []:
             if isinstance(change, dict) and str(change.get("displayName") or "").startswith("Role."):
-                value = str(change.get("newValue") or "").strip('"')
+                # A removal has only the old value.
+                value = str(change.get("newValue") or "").strip('"') or str(change.get("oldValue") or "").strip('"')
                 named.add(value)
                 ids.add(value.lower())
     return principal_id in ids and (role_id in ids or grant.permission in named)
@@ -662,6 +690,7 @@ def _add_role(
             pim=pim,
             ends=str(item.get("endDateTime") or "") if pim else "",
             created_days_ago=connectors.days_since(item.get("startDateTime")),
+            starts=str(item.get("startDateTime") or ""),
             role_definition_id=role_id,
             powers=powers.get(role_id.lower()),
         )

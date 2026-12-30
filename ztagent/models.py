@@ -199,6 +199,8 @@ class Grant:
     # "eligible" or "activated" when Privileged Identity Management holds the assignment.
     pim: str = ""
     ends: str = ""
+    # When PIM says an Entra role assignment started. The audit event for it carries the same time.
+    starts: str = ""
     role_definition_id: str = ""
     # What PIM requires to activate: approval, mfa, authentication_context, justification, ticket.
     activation_controls: tuple[str, ...] = ()

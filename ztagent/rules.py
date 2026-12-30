@@ -789,7 +789,7 @@ def _start_phrase(grant: Grant) -> str:
     if grant.start_unread:
         return f" It was assigned{where}, and the map could not tell when, so it is ranked as if it were new."
     if where:
-        return " It was assigned outside PIM, and the audit log no longer shows when."
+        return " It was assigned outside PIM. The audit log has no entry for it, so it is older than the log or only minutes old."
     return " The map has no date for when it was assigned."
 
 
