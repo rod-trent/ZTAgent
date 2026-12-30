@@ -264,12 +264,10 @@ class OutsidePimTests(unittest.TestCase):
         self.assertEqual(map_read_gaps(graph), [])
 
     def test_only_an_event_for_this_person_and_role_counts(self) -> None:
-        pim = {"initiatedBy": {"app": {"displayName": "MS-PIM"}}}
         for event in (
             added(1, person="u-ben"),
             added(1, role="other"),
             added(1, result="failure"),
-            added(1, "Add member to role", **pim),
         ):
             graph, _ = self.read(log=[event])
             self.assertIsNone(graph.grants["g-0"].created_days_ago)
@@ -430,8 +428,8 @@ class AssignerTests(unittest.TestCase):
 
         ben = {"user": {"id": "u-ben"}}
         for pim, words, finding in (("", "member", self.ADA), ("eligible", "eligible member", "unguarded_activation:g-0")):
-            for signed in ({"user": {"displayName": "Azure AD PIM", "id": None}}, {"app": {"displayName": "MS-PIM"}}):
-                done = self.event(f"Add {words} to role in PIM completed (timebound)", 0, signed)
+            for signed in ({"user": {"displayName": "Azure AD PIM", "id": None}}, {"app": {"displayName": "Azure AD PIM"}}):
+                done = self.event(f"Add {words} to role in PIM completed (timebound)", 0, signed, loggedByService="PIM")
                 asked = self.event(f"Add {words} to role in PIM requested (timebound)", 1, ben)
                 _, packets = self.read({}, start=ago(0), log=[done, asked], pim=pim)
                 self.assertIn("It was assigned by Ben today.", packets[finding].summary)
@@ -442,6 +440,30 @@ class AssignerTests(unittest.TestCase):
     def test_an_application_with_the_name_of_pim_is_not_pim(self) -> None:
         graph, _ = self.read({"app": {"appId": "app-legacy", "displayName": "MS-PIM"}})
         self.assertEqual((graph.grants["g-0"].assigned_by_id, graph.grants["g-0"].created_days_ago), ("sp-legacy", 1))
+
+    def test_a_deleted_application_with_the_name_of_pim_is_not_pim(self) -> None:
+        """Julien Ly renamed a deleted application to MS-PIM, and the warning disappeared."""
+
+        for name in ("MS-PIM", "Azure AD PIM"):
+            gone = {"app": {"appId": "deleted", "displayName": name}}
+            _, packets = self.read(gone)
+            self.assertIn(f"by {name}, which is not on the map, 1 day ago", packets[self.ADA].summary)
+            self.assertIn("can be a sign of an attack", packets[self.ADA].action)
+            log = [
+                self.event(f"Add member to role in PIM {step} (permanent)", 0, gone, loggedByService="PIM")
+                for step in ("requested", "completed")
+            ]
+            _, packets = self.read({}, start=ago(0), log=log)
+            self.assertIn(f"by {name}, which is not on the map, today", packets[self.ADA].summary)
+
+    def test_the_real_pim_is_matched_by_id(self) -> None:
+        graph = self.roles(("r", "/", {"outside_pim": True}))
+        graph.add_principal(
+            Principal(id="sp-pim", name="MS-PIM", kind=PrincipalKind.SERVICE_PRINCIPAL, app_id="pim", microsoft=True)
+        )
+        for by, expected in (({"servicePrincipalId": "sp-pim"}, True), ({"appId": "pim"}, True), ({"appId": "x"}, False)):
+            event = self.event("Add member to role", 1, {"app": {**by, "displayName": "MS-PIM"}})
+            self.assertEqual(entra._by_pim(graph, event), expected)
 
     def roles(self, *grants):
         graph = TrustGraph("tenant")
@@ -471,14 +493,44 @@ class AssignerTests(unittest.TestCase):
         )
         self.assertEqual(self.look(entra._read_pim_assigners, graph, log), [("u-ben", 2, False), ("u-ada", 2, False)])
 
+    def change(self, activity, days, by, field, value, old=False, scope=""):
+        changed = [
+            {"displayName": name, "oldValue": item if old else None, "newValue": None if old else item}
+            for name, item in ((field, value), ("RoleAssignment.Scope", f'"{scope}"'))
+            if item != '""'
+        ]
+        return {**self.event(activity, days, by), "targetResources": [{"id": "u-ada", "type": "User", "modifiedProperties": changed}]}
+
+    def test_the_same_role_on_two_applications_outside_pim_is_told_apart_by_scope(self) -> None:
+        """Julien Ly found the application in RoleAssignment.Scope, with a different prefix on a removal."""
+
+        ben, ada = {"user": {"id": "u-ben"}}, {"user": {"id": "u-ada"}}
+        outside = {"outside_pim": True}
+
+        def given(activity, days, by, app, **extra):
+            return self.change(activity, days, by, "Role.TemplateId", '"r"', scope=app, **extra)
+
+        one = given("Add scoped member to role", 5, ben, "Application_APP-1")
+        two = given("Add scoped member to role", 2, ada, "Application_app-2")
+        vague = given("Add member to role outside of PIM (permanent)", 2, ada, "")
+        both = self.roles(("r", "/app-1", outside), ("r", "/app-2", outside))
+        self.assertEqual(self.look(entra._read_role_dates, both, [one, two, vague]), [("u-ben", 5, False), ("u-ada", 2, False)])
+        gone = given("Remove scoped member from role", 1, ada, "DirectoryObject_app-2", old=True)
+        left = self.roles(("r", "/app-1", outside))
+        self.assertEqual(self.look(entra._read_role_dates, left, [one, two, vague, gone]), [("u-ben", 5, False)])
+        again = self.roles(("r", "/app-1", outside), ("r", "/app-2", outside))
+        self.assertEqual(self.look(entra._read_role_dates, again, [one, two, vague, gone]), [("u-ben", 5, False), ("", None, True)])
+        custom = [
+            self.change("Add role assignment to role definition", days, by, "RoleDefinition.DisplayName", '"Desk"', scope=scope)
+            for days, by, scope in ((6, ben, ""), (1, ada, "Application_app-1"))
+        ]
+        self.assertEqual(self.look(entra._read_role_dates, self.roles(("c", "/", outside)), custom), [("u-ben", 6, False)])
+
     def test_scoped_and_custom_roles_outside_pim_are_found(self) -> None:
         ben, ada = {"user": {"id": "u-ben"}}, {"user": {"id": "u-ada"}}
         outside = {"outside_pim": True}
 
-        def change(activity, days, by, field, value, old=False):
-            changed = {"displayName": field, "oldValue": value if old else None, "newValue": None if old else value}
-            return {**self.event(activity, days, by), "targetResources": [{"id": "u-ada", "type": "User", "modifiedProperties": [changed]}]}
-
+        change = self.change
         custom = change("Add role assignment to role definition", 3, ben, "RoleDefinition.DisplayName", '"Desk"')
         self.assertEqual(self.look(entra._read_role_dates, self.roles(("c", "/", outside)), [custom]), [("u-ben", 3, False)])
         gone = change("Remove role assignment from role definition", 1, ben, "RoleDefinition.DisplayName", '"Desk"', old=True)

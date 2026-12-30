@@ -280,12 +280,15 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
         for grant in grants:
             scoped = bool(role_scope(grant))
             others = [bool(role_scope(item)) for item in grants if item.id != grant.id]
+            held = _scope_id(role_scope(grant))
+            elsewhere = {_scope_id(role_scope(item)) for item in grants if item.id != grant.id} - {""}
 
             def mine(rows: list[dict]) -> list[tuple[datetime, dict]]:
                 return [
                     (when, event)
                     for event in rows
                     if event.get("activityDisplayName") not in (_WIDE_ONLY if scoped else _SCOPED_ONLY)
+                    and _in_scope(event, held, elsewhere)
                     and _adds_role(graph, event, principal_id, role_id, grant)
                     and (when := connectors.read_time(event.get("activityDateTime"))) is not None
                 ]
@@ -293,10 +296,11 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
             found, gone = mine(events), [when for when, _ in mine(removals)]
             if gone:
                 found = [(when, event) for when, event in found if when > max(gone)]
-            # The map does not read which scope an event names, so two assignments of one role are told apart
-            # only when one covers the whole directory and the activity says which kind it was.
-            sure = [] if scoped in others else found
-            if others:
+            # An event that names this scope is about this assignment. Without one, two assignments of one role are
+            # told apart only when one covers the whole directory and the activity says which kind it was.
+            exact = [(when, event) for when, event in found if held and _event_scope(event)[1] == held]
+            sure = exact or ([] if scoped in others else found)
+            if others and not exact:
                 sure = [(when, event) for when, event in sure if event.get("activityDisplayName") in _WIDE_ONLY | _SCOPED_ONLY]
             if sure and removals_read:
                 latest = max(when for when, _ in sure)
@@ -340,13 +344,21 @@ def _is_reported(activity: str) -> bool:
 
 
 def _by_pim(graph: TrustGraph, event: dict) -> bool:
-    """True when PIM itself made the change. Another account with PIM's name is on the map, so it is not PIM."""
+    """True when PIM itself made the change. Anyone can take PIM's name, and a deleted application keeps it in the log.
+
+    MS-PIM is on the map as a Microsoft application, so its id has to match. "Azure AD PIM" is not on the map.
+    PIM signs only completed events that way, in its own log.
+    """
 
     starter = event.get("initiatedBy")
-    raw = starter if isinstance(starter, dict) else {}
-    found, _ = _identity(graph, raw)
-    names = {str(raw[key].get("displayName") or "") for key in ("user", "app") if isinstance(raw.get(key), dict)}
-    return bool(names & _PIM_NAMES) and (not found or graph.principal(found).microsoft)
+    found, name = _identity(graph, starter if isinstance(starter, dict) else {})
+    if found:
+        return graph.principal(found).microsoft and graph.principal(found).name in _PIM_NAMES
+    return (
+        name in _PIM_NAMES
+        and str(event.get("loggedByService") or "") == "PIM"
+        and "in PIM completed" in str(event.get("activityDisplayName") or "")
+    )
 
 
 def _identity(graph: TrustGraph, raw: dict) -> tuple[str, str]:
@@ -425,6 +437,40 @@ def _role_events(token: str, activities: tuple[str, ...]) -> tuple[list[dict], b
     return events, complete
 
 
+def _scope_id(scope: str) -> str:
+    return scope.rstrip("/").rpartition("/")[2].lower()
+
+
+def _event_scope(event: dict) -> tuple[str, str]:
+    """What kind of object an event limits the role to, and its id, such as Application_<id>. Empty when it does not say."""
+
+    for target in event.get("targetResources") or []:
+        for change in (target.get("modifiedProperties") or []) if isinstance(target, dict) else []:
+            if isinstance(change, dict) and change.get("displayName") == "RoleAssignment.Scope":
+                kind, _, found = _changed(change).lower().rpartition("_")
+                if kind and found:
+                    return kind, found
+    return "", ""
+
+
+def _in_scope(event: dict, held: str, elsewhere: set[str]) -> bool:
+    """False when an event names a scope other than the one held."""
+
+    kind, found = _event_scope(event)
+    if not found:
+        return True
+    if held:
+        return found == held
+    # The role covers the whole directory. An application is not that, and neither is a scope held separately.
+    return kind != "application" and found not in elsewhere
+
+
+def _changed(change: dict) -> str:
+    """The value an event set. A removal has only the old one."""
+
+    return str(change.get("newValue") or "").strip('"') or str(change.get("oldValue") or "").strip('"')
+
+
 def _adds_role(graph: TrustGraph, event: dict, principal_id: str, role_id: str, grant: Grant) -> bool:
     """True when an audit event gave this principal this role, or took it away."""
 
@@ -443,8 +489,7 @@ def _adds_role(graph: TrustGraph, event: dict, principal_id: str, role_id: str, 
             named.add(str(target.get("displayName") or ""))
         for change in target.get("modifiedProperties") or []:
             if isinstance(change, dict) and str(change.get("displayName") or "").startswith(("Role.", "RoleDefinition.")):
-                # A removal has only the old value.
-                value = str(change.get("newValue") or "").strip('"') or str(change.get("oldValue") or "").strip('"')
+                value = _changed(change)
                 named.add(value)
                 ids.add(value.lower())
     return principal_id in ids and (role_id in ids or grant.permission in named)
