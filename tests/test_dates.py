@@ -315,9 +315,9 @@ class AssignerTests(unittest.TestCase):
             if "/roleAssignments?" in path:
                 return [] if pim else [role]
             if "/roleEligibilityScheduleInstances" in path:
-                return [{**role, "startDateTime": start}] if pim else []
+                return [{**role, "startDateTime": start, "roleEligibilityScheduleId": "req-1"}] if pim else []
             if "/roleAssignmentScheduleInstances" in path:
-                return [] if pim else [{**role, "assignmentType": "Assigned", "startDateTime": start}]
+                return [] if pim else [{**role, "assignmentType": "Assigned", "startDateTime": start, "roleAssignmentScheduleId": "req-1"}]
             return []
 
         graph = TrustGraph("tenant")
@@ -372,15 +372,16 @@ class AssignerTests(unittest.TestCase):
         for pim, words, finding in (("", "member", self.ADA), ("eligible", "eligible member", "unguarded_activation:g-0")):
             for length in ("permanent", "timebound"):
                 activity = f"Add {words} to role in PIM completed ({length})"
-                log = [self.event(activity, 2, legacy), self.event(activity, 9, ben), self.event(activity, 1, ben, result="failure")]
+                log = [self.event(activity, 2, legacy), self.event(activity, 9, ben, "req-0"), self.event(activity, 1, ben, result="failure")]
                 _, packets = self.read({}, start=ago(2), log=log, pim=pim)
                 self.assertIn("It was assigned by Legacy Sync 2 days ago.", packets[finding].summary)
                 self.assertIn(self.LEGACY, packets[finding].evidence["related_findings"])
                 self.assertIn(activity, self.asked)
 
-    def event(self, activity, days, by, **extra):
+    def event(self, activity, days, by, request="REQ-1", **extra):
         targets = [{"id": GLOBAL_ADMIN, "type": "Role"}, {"id": "u-ada", "type": "User"}]
-        return {**added(days, activity, initiatedBy=by), "targetResources": targets, **extra}
+        details = [{"key": "RoleAssignmentRequestId", "value": request}]
+        return {**added(days, activity, initiatedBy=by), "targetResources": targets, "additionalDetails": details, **extra}
 
     def test_an_empty_answer_is_not_silent(self) -> None:
         for pim, finding in (("", self.ADA), ("eligible", "unguarded_activation:g-0")):
@@ -400,7 +401,7 @@ class AssignerTests(unittest.TestCase):
         ben, legacy = {"user": {"id": "u-ben"}}, {"app": {"appId": "app-legacy"}}
         for pim, words, finding in (("", "member", self.ADA), ("eligible", "eligible member", "unguarded_activation:g-0")):
             activity = f"Add {words} to role in PIM completed (permanent)"
-            monday = self.event(activity, 2, ben)
+            monday = self.event(activity, 2, ben, "req-0")
             graph, packets = self.read({}, start=ago(0), log=[monday], pim=pim)
             self.assertEqual(graph.grants["g-0"].assigned_by_name, "")
             self.assertIn("It was assigned today. The map could not tell who assigned it.", packets[finding].summary)
@@ -424,22 +425,71 @@ class AssignerTests(unittest.TestCase):
             graph, _ = self.read(ben, log=[removed, again])
             self.assertEqual((graph.grants["g-0"].created_days_ago, graph.grants["g-0"].assigned_by_id), (0, "sp-legacy"))
 
-    def test_two_scopes_are_told_apart_by_when_they_started(self) -> None:
-        activity = "Add member to role in PIM completed (permanent)"
-        log = [self.event(activity, 2, {"user": {"id": "u-ben"}}), self.event(activity, 5, {"user": {"id": "u-ada"}})]
-        for second, expected in ((5, ["u-ben", "u-ada"]), (2, ["", ""])):
-            graph = TrustGraph("tenant")
-            for person in ("u-ada", "u-ben"):
-                graph.add_principal(Principal(id=person, name=person, kind=PrincipalKind.HUMAN))
-            graph.add_resource(Resource("role", "Role", ResourceKind.DIRECTORY_ROLE, Sensitivity.MODERATE))
-            for number, days in enumerate((2, second)):
-                graph.add_grant(
-                    Grant(f"g-{number}", "u-ada", "role", "Global Administrator", Mechanism.DIRECTORY_ROLE, True, days,
-                          starts=ago(days), role_definition_id=GLOBAL_ADMIN)
-                )
-            with mock.patch.object(connectors, "_graph_list", side_effect=lambda _t, path, version="v1.0": log if "permanent" in path else []):
-                entra._read_pim_assigners(graph, "t")
-            self.assertEqual([graph.grants[item].assigned_by_id for item in ("g-0", "g-1")], expected)
+    def test_a_role_that_starts_later_names_who_asked_and_not_pim(self) -> None:
+        """Julien Ly set a role to start five minutes later. PIM signed the completed event."""
+
+        ben = {"user": {"id": "u-ben"}}
+        for pim, words, finding in (("", "member", self.ADA), ("eligible", "eligible member", "unguarded_activation:g-0")):
+            for signed in ({"user": {"displayName": "Azure AD PIM", "id": None}}, {"app": {"displayName": "MS-PIM"}}):
+                done = self.event(f"Add {words} to role in PIM completed (timebound)", 0, signed)
+                asked = self.event(f"Add {words} to role in PIM requested (timebound)", 1, ben)
+                _, packets = self.read({}, start=ago(0), log=[done, asked], pim=pim)
+                self.assertIn("It was assigned by Ben today.", packets[finding].summary)
+                _, packets = self.read({}, start=ago(0), log=[done], pim=pim)
+                self.assertIn("The map could not tell who assigned it.", packets[finding].summary)
+                self.assertNotIn("Azure AD PIM", packets[finding].summary)
+
+    def test_an_application_with_the_name_of_pim_is_not_pim(self) -> None:
+        graph, _ = self.read({"app": {"appId": "app-legacy", "displayName": "MS-PIM"}})
+        self.assertEqual((graph.grants["g-0"].assigned_by_id, graph.grants["g-0"].created_days_ago), ("sp-legacy", 1))
+
+    def roles(self, *grants):
+        graph = TrustGraph("tenant")
+        for person in ("u-ada", "u-ben"):
+            graph.add_principal(Principal(id=person, name=person, kind=PrincipalKind.HUMAN))
+        for number, (role, scope, fields) in enumerate(grants):
+            resource = entra.entra_role_resource(role, scope)
+            graph.add_resource(Resource(resource, "Role", ResourceKind.DIRECTORY_ROLE, Sensitivity.MODERATE))
+            graph.add_grant(
+                Grant(f"g-{number}", "u-ada", resource, "Desk", Mechanism.DIRECTORY_ROLE, True, role_definition_id=role, **fields)
+            )
+        return graph
+
+    def look(self, function, graph, log):
+        def listed(_token, path, version="v1.0"):
+            return [item for item in log if item["activityDisplayName"] == unquote(path).split("'")[1]]
+
+        with mock.patch.object(connectors, "_graph_list", side_effect=listed):
+            function(graph, "t")
+        return [(grant.assigned_by_id, grant.created_days_ago, grant.start_unread) for grant in graph.grants.values()]
+
+    def test_the_same_role_on_two_applications_is_told_apart_by_the_request(self) -> None:
+        activity = "Add member to role in PIM requested (permanent)"
+        log = [self.event(activity, 2, {"user": {"id": "u-ben"}}, "one"), self.event(activity, 2, {"user": {"id": "u-ada"}}, "two")]
+        graph = self.roles(
+            ("r", "/app-1", {"created_days_ago": 2, "schedule_id": "one"}), ("r", "/app-2", {"created_days_ago": 2, "schedule_id": "two"})
+        )
+        self.assertEqual(self.look(entra._read_pim_assigners, graph, log), [("u-ben", 2, False), ("u-ada", 2, False)])
+
+    def test_scoped_and_custom_roles_outside_pim_are_found(self) -> None:
+        ben, ada = {"user": {"id": "u-ben"}}, {"user": {"id": "u-ada"}}
+        outside = {"outside_pim": True}
+
+        def change(activity, days, by, field, value, old=False):
+            changed = {"displayName": field, "oldValue": value if old else None, "newValue": None if old else value}
+            return {**self.event(activity, days, by), "targetResources": [{"id": "u-ada", "type": "User", "modifiedProperties": [changed]}]}
+
+        custom = change("Add role assignment to role definition", 3, ben, "RoleDefinition.DisplayName", '"Desk"')
+        self.assertEqual(self.look(entra._read_role_dates, self.roles(("c", "/", outside)), [custom]), [("u-ben", 3, False)])
+        gone = change("Remove role assignment from role definition", 1, ben, "RoleDefinition.DisplayName", '"Desk"', old=True)
+        self.assertEqual(self.look(entra._read_role_dates, self.roles(("c", "/", outside)), [custom, gone]), [("", None, True)])
+        scoped = change("Add scoped member to role", 4, ben, "Role.TemplateId", '"r"')
+        wide = change("Add member to role", 6, ada, "Role.TemplateId", '"r"')
+        self.assertEqual(self.look(entra._read_role_dates, self.roles(("r", "/app-1", outside)), [scoped, wide]), [("u-ben", 4, False)])
+        both = self.roles(("r", "/app-1", outside), ("r", "/", outside))
+        self.assertEqual(self.look(entra._read_role_dates, both, [scoped, wide]), [("u-ben", 4, False), ("u-ada", 6, False)])
+        twins = self.roles(("r", "/app-1", outside), ("r", "/app-2", outside))
+        self.assertEqual(self.look(entra._read_role_dates, twins, [scoped]), [("", None, True)] * 2)
 
     def test_a_role_older_than_the_log_is_not_looked_up(self) -> None:
         _, packets = self.read({}, start=ago(200))

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import urllib.parse
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ztagent import connectors
 from ztagent.azure import activation_policy, policy_rules
@@ -52,23 +52,47 @@ ACTIVATIONS_UNREAD = "Entra PIM activations"
 ROLE_DATES_UNREAD = "The audit log entries that say when some Entra roles were assigned"
 ROLE_ASSIGNERS_UNREAD = "The audit log entries that say who assigned some Entra roles through PIM"
 # PIM logs the first one, and the directory logs the second even without PIM.
-_ROLE_ADDED = ("Add member to role outside of PIM (permanent)", "Add member to role")
+# A role limited to part of the directory and a custom role each have their own directory activity.
+_UNIT = "scoped over Restricted Management Administrative Unit"
+_ROLE_ADDED = (
+    "Add member to role outside of PIM (permanent)",
+    "Add member to role",
+    "Add scoped member to role",
+    f"Add member to role {_UNIT}",
+    "Add role assignment to role definition",
+)
 # The directory logs a removal, and PIM logs one made there.
-_ROLE_REMOVED = ("Remove member from role", "Remove member from role in PIM completed (permanent)")
+_ROLE_REMOVED = (
+    "Remove member from role",
+    "Remove scoped member from role",
+    f"Remove member from role {_UNIT}",
+    "Remove role assignment from role definition",
+    "Remove member from role in PIM completed (permanent)",
+)
+_WIDE_ONLY = frozenset({"Add member to role", "Remove member from role"})
+_SCOPED_ONLY = frozenset(
+    {
+        "Add scoped member to role",
+        "Remove scoped member from role",
+        f"Add member to role {_UNIT}",
+        f"Remove member from role {_UNIT}",
+    }
+)
+# How PIM signs what it does itself.
+_PIM_NAMES = frozenset({"MS-PIM", "Azure AD PIM"})
 # What PIM logs when someone assigns a role through it, by the kind of assignment.
 _PIM_ADDED = {
-    "": ("Add member to role in PIM completed (permanent)", "Add member to role in PIM completed (timebound)"),
-    "eligible": (
-        "Add eligible member to role in PIM completed (permanent)",
-        "Add eligible member to role in PIM completed (timebound)",
-    ),
+    wanted: tuple(
+        f"Add {words} to role in PIM {step} ({length})"
+        for step in ("requested", "completed")
+        for length in ("permanent", "timebound")
+    )
+    for wanted, words in (("", "member"), ("eligible", "eligible member"))
 }
 # The longest Microsoft keeps the audit log. A free tenant keeps 7 days.
 LOG_DAYS = 30
 # Julien Ly saw the PIM event within a minute of the assignment.
 _SAME_CHANGE = timedelta(minutes=10)
-# He measured less than a tenth of a second between PIM's start date and the event, on four assignments.
-_SAME_START = timedelta(minutes=1)
 GROUP_ELIGIBLE_UNREAD = "the eligible members and owners"
 GROUP_OWNERS_UNREAD = "the owners"
 GROUP_APP_MEMBERS_UNREAD = "the application members"
@@ -221,15 +245,16 @@ def mark_role_activations(graph: TrustGraph, instances: list[dict]) -> None:
         if kind(item) == "activated" and key(item) not in assigned
     }
     # A role assignment has no date of its own. PIM lists when each assigned one started, except one made outside PIM.
-    starts = {key(item): str(item.get("startDateTime") or "") for item in instances if kind(item) == "assigned"}
+    starts = {key(item): item for item in instances if kind(item) == "assigned"}
     for grant in list(graph.grants.values()):
         found = (grant.principal_id, grant.resource_id)
         if grant.mechanism != Mechanism.DIRECTORY_ROLE or not grant.standing:
             continue
         if found in ends:
             graph.grants[grant.id] = replace(grant, standing=False, pim="activated", ends=ends[found])
-        elif (age := connectors.days_since(starts.get(found))) is not None:
-            graph.grants[grant.id] = replace(grant, created_days_ago=age, starts=starts[found])
+        elif (age := connectors.days_since(starts.get(found, {}).get("startDateTime"))) is not None:
+            schedule_id = str(starts[found].get("roleAssignmentScheduleId") or "")
+            graph.grants[grant.id] = replace(grant, created_days_ago=age, schedule_id=schedule_id)
         elif found in starts:
             graph.grants[grant.id] = replace(grant, outside_pim=True)
 
@@ -252,24 +277,30 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
     removals, removals_read = _role_events(token, _ROLE_REMOVED)
     complete = complete and removals_read
     for (principal_id, role_id), grants in undated.items():
-        found = [
-            (when, event)
-            for event in events
-            if _adds_role(event, principal_id, role_id, grants[0])
-            and (when := connectors.read_time(event.get("activityDateTime"))) is not None
-        ]
-        gone = [
-            when
-            for event in removals
-            if _adds_role(event, principal_id, role_id, grants[0])
-            and (when := connectors.read_time(event.get("activityDateTime"))) is not None
-        ]
-        if gone:
-            found = [(when, event) for when, event in found if when > max(gone)]
         for grant in grants:
-            if found and len(grants) == 1 and removals_read:
-                latest = max(when for when, _ in found)
-                by_id, by_name = _assigner(graph, [event for when, event in found if latest - when <= _SAME_CHANGE])
+            scoped = bool(role_scope(grant))
+            others = [bool(role_scope(item)) for item in grants if item.id != grant.id]
+
+            def mine(rows: list[dict]) -> list[tuple[datetime, dict]]:
+                return [
+                    (when, event)
+                    for event in rows
+                    if event.get("activityDisplayName") not in (_WIDE_ONLY if scoped else _SCOPED_ONLY)
+                    and _adds_role(graph, event, principal_id, role_id, grant)
+                    and (when := connectors.read_time(event.get("activityDateTime"))) is not None
+                ]
+
+            found, gone = mine(events), [when for when, _ in mine(removals)]
+            if gone:
+                found = [(when, event) for when, event in found if when > max(gone)]
+            # The map does not read which scope an event names, so two assignments of one role are told apart
+            # only when one covers the whole directory and the activity says which kind it was.
+            sure = [] if scoped in others else found
+            if others:
+                sure = [(when, event) for when, event in sure if event.get("activityDisplayName") in _WIDE_ONLY | _SCOPED_ONLY]
+            if sure and removals_read:
+                latest = max(when for when, _ in sure)
+                by_id, by_name = _assigner(graph, [event for when, event in sure if latest - when <= _SAME_CHANGE])
                 graph.grants[grant.id] = replace(
                     grant,
                     created_days_ago=connectors.days_since(latest.isoformat()),
@@ -278,7 +309,6 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
                     assigner_unread=not by_name,
                 )
             elif found or gone or not complete:
-                # The log does not say which scope it was, so two assignments of one role cannot be told apart.
                 # A role held after its last removal was given again, and that event has not arrived.
                 graph.grants[grant.id] = replace(grant, start_unread=True)
     if not complete:
@@ -288,18 +318,35 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
 def _assigner(graph: TrustGraph, events: list[dict]) -> tuple[str, str]:
     """Who made the change, as a map id and a name. PIM and the directory can each log the same change.
 
-    The directory made the change, so its event is asked first, starting with the latest.
+    The directory made the change, or someone asked PIM for it, so those events come first, starting with
+    the latest. When a role starts later, PIM signs the completed event itself. PIM did not decide that.
     """
 
     named = ("", "")
     latest = sorted(events, key=lambda item: str(item.get("activityDateTime") or ""), reverse=True)
-    for event in sorted(latest, key=lambda item: item.get("activityDisplayName") != _ROLE_ADDED[1]):
+    for event in sorted(latest, key=lambda item: _is_reported(str(item.get("activityDisplayName") or ""))):
+        if _by_pim(graph, event):
+            continue
         starter = event.get("initiatedBy")
         found = _identity(graph, starter if isinstance(starter, dict) else {})
         if found[0]:
             return found
         named = named if named[1] else found
     return named
+
+
+def _is_reported(activity: str) -> bool:
+    return "outside of PIM" in activity or "in PIM completed" in activity
+
+
+def _by_pim(graph: TrustGraph, event: dict) -> bool:
+    """True when PIM itself made the change. Another account with PIM's name is on the map, so it is not PIM."""
+
+    starter = event.get("initiatedBy")
+    raw = starter if isinstance(starter, dict) else {}
+    found, _ = _identity(graph, raw)
+    names = {str(raw[key].get("displayName") or "") for key in ("user", "app") if isinstance(raw.get(key), dict)}
+    return bool(names & _PIM_NAMES) and (not found or graph.principal(found).microsoft)
 
 
 def _identity(graph: TrustGraph, raw: dict) -> tuple[str, str]:
@@ -322,52 +369,46 @@ def _read_pim_assigners(graph: TrustGraph, token: str) -> None:
     PIM's own request lists would say it too. Reading them needs a write permission, and without it
     Graph returns an empty list instead of an error, so the map does not use them.
 
-    PIM shows a new assignment minutes before its event reaches the log. An event counts only when its
-    time matches the start, so an earlier assignment of the same role is not taken for this one.
+    Each event carries the id of the request, and PIM uses that id for the schedule it creates. So an earlier
+    assignment of the same role, or the same role on another application, is not taken for this one.
     """
 
     complete = True
     for wanted, activities in _PIM_ADDED.items():
-        dated: dict[tuple[str, str], list[Grant]] = {}
-        for grant in graph.grants.values():
-            if (
-                grant.mechanism == Mechanism.DIRECTORY_ROLE
-                and grant.pim == wanted
-                and not grant.outside_pim
-                and not grant.assigned_by_name
-                and grant.created_days_ago is not None
-            ):
-                dated.setdefault((grant.principal_id.lower(), grant.role_definition_id.lower()), []).append(grant)
         # An older assignment has left the log, so there is nothing to look for.
-        dated = {key: grants for key, grants in dated.items() if any(item.created_days_ago <= LOG_DAYS for item in grants)}
-        if not dated:
+        recent = [
+            grant
+            for grant in graph.grants.values()
+            if grant.mechanism == Mechanism.DIRECTORY_ROLE
+            and grant.pim == wanted
+            and not grant.outside_pim
+            and not grant.assigned_by_name
+            and grant.created_days_ago is not None
+            and grant.created_days_ago <= LOG_DAYS
+        ]
+        if not recent:
             continue
         events, read = _role_events(token, activities)
         complete = complete and read
-        for (principal_id, role_id), grants in dated.items():
-            found = [
-                (when, event)
-                for event in events
-                if _adds_role(event, principal_id, role_id, grants[0])
-                and (when := connectors.read_time(event.get("activityDateTime"))) is not None
-            ]
-            starts = {grant.id: connectors.read_time(grant.starts) for grant in grants}
-            for grant in grants:
-                if grant.created_days_ago <= LOG_DAYS:
-                    by_id, by_name = "", ""
-                    start = starts[grant.id]
-                    near = [(abs(when - start), event) for when, event in found if start and abs(when - start) <= _SAME_START]
-                    # The log does not say which scope it was, so two that started together cannot be told apart.
-                    twins = [
-                        other for key, other in starts.items() if key != grant.id and start and other and abs(other - start) <= 2 * _SAME_START
-                    ]
-                    if near and not twins:
-                        by_id, by_name = _assigner(graph, [min(near, key=lambda pair: pair[0])[1]])
-                    graph.grants[grant.id] = replace(
-                        grant, assigned_by_id=by_id, assigned_by_name=by_name, assigner_unread=not by_name
-                    )
+        by_request: dict[str, list[dict]] = {}
+        for event in events:
+            if str(event.get("result") or "success").lower() == "success":
+                by_request.setdefault(_request_id(event), []).append(event)
+        for grant in recent:
+            asked = by_request.get(grant.schedule_id.lower(), []) if grant.schedule_id else []
+            by_id, by_name = _assigner(graph, asked)
+            graph.grants[grant.id] = replace(
+                grant, assigned_by_id=by_id, assigned_by_name=by_name, assigner_unread=not by_name
+            )
     if not complete:
         _unread(graph, ROLE_ASSIGNERS_UNREAD)
+
+
+def _request_id(event: dict) -> str:
+    for item in event.get("additionalDetails") or []:
+        if isinstance(item, dict) and str(item.get("key") or "").lower() == "roleassignmentrequestid":
+            return str(item.get("value") or "").lower()
+    return ""
 
 
 def _role_events(token: str, activities: tuple[str, ...]) -> tuple[list[dict], bool]:
@@ -384,14 +425,12 @@ def _role_events(token: str, activities: tuple[str, ...]) -> tuple[list[dict], b
     return events, complete
 
 
-def _adds_role(event: dict, principal_id: str, role_id: str, grant: Grant) -> bool:
+def _adds_role(graph: TrustGraph, event: dict, principal_id: str, role_id: str, grant: Grant) -> bool:
     """True when an audit event gave this principal this role, or took it away."""
 
     if str(event.get("result") or "success").lower() != "success":
         return False
-    starter = event.get("initiatedBy") if isinstance(event.get("initiatedBy"), dict) else {}
-    app = starter.get("app") if isinstance(starter.get("app"), dict) else {}
-    if grant.outside_pim and str(app.get("displayName") or "") == "MS-PIM":
+    if grant.outside_pim and _by_pim(graph, event):
         # PIM turned on an activation. That is not when the direct assignment was made.
         return False
     ids: set[str] = set()
@@ -403,7 +442,7 @@ def _adds_role(event: dict, principal_id: str, role_id: str, grant: Grant) -> bo
         if str(target.get("type") or "").lower() == "role":
             named.add(str(target.get("displayName") or ""))
         for change in target.get("modifiedProperties") or []:
-            if isinstance(change, dict) and str(change.get("displayName") or "").startswith("Role."):
+            if isinstance(change, dict) and str(change.get("displayName") or "").startswith(("Role.", "RoleDefinition.")):
                 # A removal has only the old value.
                 value = str(change.get("newValue") or "").strip('"') or str(change.get("oldValue") or "").strip('"')
                 named.add(value)
@@ -690,7 +729,7 @@ def _add_role(
             pim=pim,
             ends=str(item.get("endDateTime") or "") if pim else "",
             created_days_ago=connectors.days_since(item.get("startDateTime")),
-            starts=str(item.get("startDateTime") or ""),
+            schedule_id=str(item.get("roleEligibilityScheduleId") or "") if pim else "",
             role_definition_id=role_id,
             powers=powers.get(role_id.lower()),
         )
