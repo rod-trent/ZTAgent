@@ -501,6 +501,43 @@ class AssignerTests(unittest.TestCase):
         ]
         return {**self.event(activity, days, by), "targetResources": [{"id": "u-ada", "type": "User", "modifiedProperties": changed}]}
 
+    # A real value from Julien Ly's lab tenant. It says Tenant, and the role was for one application.
+    CUSTOM = "[AuthorizationScope Type=Tenant, Id={}, IsSelfScope=False]"
+
+    def test_a_custom_role_is_told_apart_by_the_id_and_not_the_type(self) -> None:
+        ben, ada, outside = {"user": {"id": "u-ben"}}, {"user": {"id": "u-ada"}}, {"outside_pim": True}
+
+        def custom(days, by, app, activity="Add role assignment to role definition", old=False):
+            return self.change(activity, days, by, "RoleDefinition.DisplayName", '"Desk"', old, self.CUSTOM.format(app))
+
+        log = [custom(6, ben, ""), custom(4, ada, "APP-1"), custom(2, ben, "app-2")]
+        everywhere = self.roles(("c", "/", outside), ("c", "/app-1", outside), ("c", "/app-2", outside))
+        expected = [("u-ben", 6, False), ("u-ada", 4, False), ("u-ben", 2, False)]
+        self.assertEqual(self.look(entra._read_role_dates, everywhere, log), expected)
+        gone = custom(1, ada, "app-1", "Remove role assignment from role definition", old=True)
+        left = self.roles(("c", "/", outside), ("c", "/app-2", outside))
+        self.assertEqual(self.look(entra._read_role_dates, left, [*log, gone]), [expected[0], expected[2]])
+        only = self.roles(("c", "/app-2", outside))
+        self.assertEqual(self.look(entra._read_role_dates, only, [custom(1, ada, "")]), [("", None, False)])
+
+    def test_a_role_on_an_administrative_unit_is_told_apart_by_the_target(self) -> None:
+        """Julien Ly's real events have no RoleAssignment.Scope here. The unit is a target of its own."""
+
+        ben, ada, outside = {"user": {"id": "u-ben"}}, {"user": {"id": "u-ada"}}, {"outside_pim": True}
+
+        def unit(activity, days, by, unit_id, old=False):
+            event = self.change(activity, days, by, "Role.TemplateId", '"r"', old)
+            event["targetResources"].append({"id": unit_id, "type": "AdministrativeUnit", "modifiedProperties": []})
+            return event
+
+        restricted = "scoped over Restricted Management Administrative Unit"
+        log = [unit("Add scoped member to role", 5, ben, "AU-1"), unit(f"Add member to role {restricted}", 2, ada, "au-2")]
+        both = self.roles(("r", "/administrativeUnits/au-1", outside), ("r", "/administrativeUnits/au-2", outside))
+        self.assertEqual(self.look(entra._read_role_dates, both, log), [("u-ben", 5, False), ("u-ada", 2, False)])
+        gone = unit(f"Remove member from role {restricted}", 1, ada, "au-2", old=True)
+        left = self.roles(("r", "/administrativeUnits/au-1", outside))
+        self.assertEqual(self.look(entra._read_role_dates, left, [*log, gone]), [("u-ben", 5, False)])
+
     def test_the_same_role_on_two_applications_outside_pim_is_told_apart_by_scope(self) -> None:
         """Julien Ly found the application in RoleAssignment.Scope, with a different prefix on a removal."""
 
@@ -522,7 +559,7 @@ class AssignerTests(unittest.TestCase):
         self.assertEqual(self.look(entra._read_role_dates, again, [one, two, vague, gone]), [("u-ben", 5, False), ("", None, True)])
         custom = [
             self.change("Add role assignment to role definition", days, by, "RoleDefinition.DisplayName", '"Desk"', scope=scope)
-            for days, by, scope in ((6, ben, ""), (1, ada, "Application_app-1"))
+            for days, by, scope in ((6, ben, ""), (1, ada, self.CUSTOM.format("app-1")))
         ]
         self.assertEqual(self.look(entra._read_role_dates, self.roles(("c", "/", outside)), custom), [("u-ben", 6, False)])
 

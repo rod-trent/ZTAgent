@@ -6,6 +6,7 @@ fails is recorded on the graph, so the map can say what it does not know.
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -298,7 +299,7 @@ def _read_role_dates(graph: TrustGraph, token: str) -> None:
                 found = [(when, event) for when, event in found if when > max(gone)]
             # An event that names this scope is about this assignment. Without one, two assignments of one role are
             # told apart only when one covers the whole directory and the activity says which kind it was.
-            exact = [(when, event) for when, event in found if held and _event_scope(event)[1] == held]
+            exact = [(when, event) for when, event in found if _names(event, held)]
             sure = exact or ([] if scoped in others else found)
             if others and not exact:
                 sure = [(when, event) for when, event in sure if event.get("activityDisplayName") in _WIDE_ONLY | _SCOPED_ONLY]
@@ -442,27 +443,50 @@ def _scope_id(scope: str) -> str:
 
 
 def _event_scope(event: dict) -> tuple[str, str]:
-    """What kind of object an event limits the role to, and its id, such as Application_<id>. Empty when it does not say."""
+    """What an event limits the role to: a kind and an id. Both are empty when it does not say.
 
-    for target in event.get("targetResources") or []:
-        for change in (target.get("modifiedProperties") or []) if isinstance(target, dict) else []:
-            if isinstance(change, dict) and change.get("displayName") == "RoleAssignment.Scope":
-                kind, _, found = _changed(change).lower().rpartition("_")
-                if kind and found:
-                    return kind, found
+    Entra writes this in three ways. An application is Application_<id>, or DirectoryObject_<id> on a removal.
+    A custom role has [AuthorizationScope Type=Tenant, Id=<id>, ...]. The type says Tenant even for one
+    application, so only the id counts, and it is empty for the whole tenant. An administrative unit is a target.
+    """
+
+    targets = [target for target in event.get("targetResources") or [] if isinstance(target, dict)]
+    for target in targets:
+        for change in target.get("modifiedProperties") or []:
+            if not isinstance(change, dict) or change.get("displayName") != "RoleAssignment.Scope":
+                continue
+            value = _changed(change).lower()
+            if "authorizationscope" in value:
+                found = re.search(r"\bid=([^,\]]*)", value)
+                if found is None:
+                    continue
+                return ("object", found[1].strip()) if found[1].strip() else ("tenant", "")
+            kind, _, object_id = value.rpartition("_")
+            if kind and object_id:
+                return kind, object_id
+    for target in targets:
+        if str(target.get("type") or "").lower() == "administrativeunit" and target.get("id"):
+            return "administrativeunit", str(target["id"]).lower()
     return "", ""
+
+
+def _names(event: dict, held: str) -> bool:
+    """True when an event says it is about exactly this scope."""
+
+    kind, found = _event_scope(event)
+    return found == held if held else kind == "tenant"
 
 
 def _in_scope(event: dict, held: str, elsewhere: set[str]) -> bool:
     """False when an event names a scope other than the one held."""
 
     kind, found = _event_scope(event)
-    if not found:
+    if not kind:
         return True
     if held:
         return found == held
-    # The role covers the whole directory. An application is not that, and neither is a scope held separately.
-    return kind != "application" and found not in elsewhere
+    # The role covers the whole directory. DirectoryObject is the one kind not known to rule that out.
+    return kind == "tenant" or (kind == "directoryobject" and found not in elsewhere)
 
 
 def _changed(change: dict) -> str:
