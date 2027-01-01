@@ -2328,21 +2328,26 @@ def _managed_identity_attach(graph: TrustGraph, identity: Principal) -> list[Rul
             evidence["pim"] = pim_grants[0].pim
             evidence["activation"] = activation_state(graph, pim_grants[0], activates)
             _note_context(graph, evidence, pim_grants[0], activates)
-        action = (
-            f"Remove {person.name}'s standing ability to assign {identity.name}, "
-            f"or remove standing {run_grant.permission} on {run_host.name}."
-        )
-        rollback = (
-            f"Restore {person.name}'s assignment rights on {identity.name} and "
-            f"standing {run_grant.permission} on {run_host.name}."
-        )
+        # The path needs both roles, so the task ends one. That is the right to assign the identity, because
+        # the person may need the other one for their own work.
+        assign_scope = graph.resource(assign_grant.resource_id).name
+        gives = f"{person.name}'s standing {assign_grant.permission} on {assign_scope}"
+        action = f"Remove {gives}, which allows assigning {identity.name}."
+        if run_grant.id != assign_grant.id:
+            action += (
+                f" {run_grant.permission} on {run_host.name} stays. "
+                f"To remove that one instead, deny this task and remove it in Azure."
+            )
+        rollback = f"Restore {gives}."
         written = next((leg for leg in legs if leg[1].app_writer is not None), None)
         stepped = written or next((leg for leg in legs if leg[1].steps), None)
         if pim_grants and written is None:
-            action = (
-                f"Require approval in PIM to activate the roles that let {person.name} assign "
-                f"{identity.name} and run {run_host.name}, or remove one of them."
-            )
+            role = pim_grants[0]
+            scope = graph.resource(role.resource_id).name
+            fix, also = _activation_fix(graph, role, f" on {scope}", graph.principal(activates))
+            action = f"{fix}.{also}"
+            rollback = f"Restore the earlier PIM activation settings for {role.permission} on {scope}."
+            evidence["fix_role_id"] = role.id
         elif stepped is not None:
             action, rollback, step = _step_fix(graph, stepped[1])
             evidence["fix_grant_ids"] = step.id

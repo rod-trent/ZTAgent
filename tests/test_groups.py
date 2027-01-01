@@ -273,6 +273,47 @@ class AzureGroupTests(unittest.TestCase):
         self.assertNotIn("g-run", clear)
         self.assertNotIn(attach, ranked(apply_fix(graph, packets[attach]))[0])
 
+    def test_attaching_an_identity_ends_one_role_and_it_is_the_one_named(self) -> None:
+        """Issue 2, from Julien Ly. The task said one or the other, and the write removed both."""
+
+        names = ("ZT_GRAPH_TENANT", "ZT_GRAPH_CLIENT_ID", "ZT_GRAPH_CLIENT_SECRET")
+        role = "/providers/Microsoft.Authorization/roleAssignments/"
+        assign, run = f"/subscriptions/s{role}assign", f"/subscriptions/s{role}run"
+        attach = "managed_identity_attach:p-ada:p-etl"
+        cases = (("", "", assign, "Managed Identity Operator"), ("", "eligible", run, "Contributor"),
+                 ("eligible", "", assign, "Managed Identity Operator"))
+        for assign_pim, run_pim, changed, permission in cases:
+            with self.subTest(assign=assign_pim, run=run_pim):
+                graph = azure_group()
+                graph.grants.pop("g-ops-etl-host")
+                graph.principals["p-etl"] = replace(
+                    graph.principals["p-etl"], identity_scope="user", identity_resource_id="r-uai"
+                )
+                graph.add_resource(Resource("r-uai", "etl identity", ResourceKind.APP, Sensitivity.MODERATE))
+                graph.add_resource(Resource("r-vm2", "spare vm", ResourceKind.APP, Sensitivity.MODERATE))
+                for grant_id, where, what, pim in (
+                    (assign, "r-uai", "Managed Identity Operator", assign_pim),
+                    (run, "r-vm2", "Contributor", run_pim),
+                ):
+                    graph.add_grant(
+                        Grant(grant_id, "p-ada", where, what, Mechanism.GROUP, standing=not pim, pim=pim, activation_read=bool(pim))
+                    )
+                packet = ranked(graph)[0][attach]
+                self.assertIn(permission, packet.action.split(".")[0])
+                self.assertIn(permission, packet.rollback)
+                self.assertIn(attach, packet.side_effects.closes)
+                after = apply_fix(graph, packet)
+                self.assertEqual([item for item in (assign, run) if after.grants[item] != graph.grants[item]], [changed])
+                raw = {"grant_id": packet.grant_id, "evidence": packet.evidence}
+                with (
+                    mock.patch.dict(os.environ, {name: "x" for name in names}),
+                    mock.patch("ztagent.azure.azure_configured", return_value=True),
+                    mock.patch("ztagent.azure.delete_role_assignment") as deleted,
+                ):
+                    _graph_write(packet.rule_id, raw, "p-ada")
+                live = [] if assign_pim or run_pim else [mock.call(assign)]
+                self.assertEqual(deleted.call_args_list, live)
+
     def test_a_live_write_leaves_the_group_and_its_assignment_alone(self) -> None:
         names = ("ZT_GRAPH_TENANT", "ZT_GRAPH_CLIENT_ID", "ZT_GRAPH_CLIENT_SECRET")
         for permission, pim in ((MEMBER, "eligible"), (OWNER, "")):

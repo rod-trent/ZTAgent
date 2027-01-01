@@ -85,6 +85,7 @@ class LogState:
     accepted: set[str] = field(default_factory=set)
     retired: set[str] = field(default_factory=set)
     requested: set[str] = field(default_factory=set)
+    ended: set[str] = field(default_factory=set)
     full_grants: dict[str, AuditEvent] = field(default_factory=dict)
     events: list[AuditEvent] = field(default_factory=list)
 
@@ -380,6 +381,8 @@ def replay(events: list[AuditEvent]) -> LogState:
             state.accepted.add(event.request_id)
         elif event.kind == "task_retired":
             state.retired.add(event.request_id)
+        elif event.kind == "path_ended":
+            state.ended.add(event.request_id)
     return state
 
 
@@ -799,16 +802,21 @@ def _unread_still_acknowledged(state: LogState, packet_id: str) -> bool:
     """True when a person already saw this unread map gap and it has not left."""
 
     latest = _earlier_occurrence(state, packet_id)
-    return latest is not None and latest.id in state.accepted and latest.rule_id in UNREAD_RULES
+    return (
+        latest is not None
+        and latest.id in state.accepted
+        and latest.id not in state.ended
+        and latest.rule_id in UNREAD_RULES
+    )
 
 
 def _open_occurrence(state: LogState, packet_id: str) -> bool:
-    """True when this packet already has a request that is still waiting or denied."""
+    """True when this packet has a request that is still waiting, or was denied and the path has not ended since."""
 
     for record in state.records.values():
         if record.packet_id != packet_id:
             continue
-        if record.id in state.accepted or record.id in state.retired:
+        if record.id in state.accepted or record.id in state.retired or record.id in state.ended:
             continue
         return True
     return False
@@ -1335,21 +1343,20 @@ def _path_ended(
     if RANK_ID not in state.accepted:
         return []
     current = {packet.id for packet in assess(graph).packets}
-    recorded = {
-        event.request_id
-        for event in state.events
-        if event.kind == "path_ended"
-    }
     source = _latest_graph_event(state)
     events: list[AuditEvent] = []
     for record in _ordered_records(state):
         if not record.packet_id or record.packet_id in current:
             continue
-        if record.id not in state.accepted and record.id not in state.granted:
+        denied = state.denied.get(record.id)
+        if denied is not None and record.rule_id == "token_theft":
+            # An alert is not a ranked path, so its absence from the ranking does not mean it ended.
             continue
-        if record.id in recorded:
+        if denied is None and record.id not in state.accepted and record.id not in state.granted:
             continue
-        decision = state.granted.get(record.id)
+        if record.id in state.ended:
+            continue
+        decision = denied or state.granted.get(record.id)
         accepted = _accept_event(state, record.id)
         ended_by = source or ("" if accepted is None else accepted.id)
         ended_at = clock()

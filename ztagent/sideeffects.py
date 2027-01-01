@@ -234,10 +234,8 @@ def apply_fix(graph: TrustGraph, packet: DecisionPacket) -> TrustGraph:
             else:
                 _end_live(copy, grant_id)
     elif rule in {"managed_identity_use", "managed_identity_attach"} and packet.grant_id:
-        _end_live(copy, packet.grant_id)
-        run_grant_id = packet.evidence.get("host_grant_id")
-        if rule == "managed_identity_attach" and run_grant_id:
-            _end_live(copy, run_grant_id)
+        # Attaching an identity takes two roles, and ending one closes the path. The packet names which one.
+        _end_live(copy, packet.evidence.get("fix_role_id") or packet.grant_id)
     elif rule in PERMISSION_RULES and packet.grant_id:
         _end_writer(copy, packet.grant_id)
     elif rule in {"unguarded_activation", "group_path_to_role"} and packet.grant_id:

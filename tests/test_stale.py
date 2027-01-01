@@ -16,7 +16,15 @@ if str(ROOT) not in sys.path:
 
 from dataclasses import replace
 
-from ztagent.agents import AuthorizationError, authorize_task, packet_authorization, sync_ledger, views
+from ztagent.agents import (
+    AuthorizationError,
+    authorize_task,
+    deny_task,
+    ended_paths,
+    packet_authorization,
+    sync_ledger,
+    views,
+)
 from ztagent.auditlog import AuditEvent, append_events, load_events
 from ztagent.cli import main
 from ztagent.estate import graph_to_dict, latest_graph
@@ -282,8 +290,6 @@ class StaleRankingTests(unittest.TestCase):
         self.assertTrue(ended["decision_id"])
 
     def test_denying_a_remap_stops_the_next_read(self) -> None:
-        from ztagent.agents import deny_task
-
         self._rank()
         deny_task(
             self.ledger,
@@ -293,6 +299,88 @@ class StaleRankingTests(unittest.TestCase):
         )
         _events, state = sync_ledger(self.ledger)
         self.assertNotIn("cartographer:map~3", {item.id for item in views(state)})
+
+    def _note(self, change) -> None:
+        """Log the estate after a change made outside ZTAgent, as a later read would."""
+
+        events = load_events(self.ledger)
+        graph = latest_graph(events)
+        change(graph)
+        event = AuditEvent(
+            id=f"evt-{len(events) + 1:04d}",
+            at=events[-1].at,
+            agent="cartographer",
+            kind="estate_noted",
+            message="The estate changed outside ZTAgent.",
+            actor="cartographer",
+            data={"graph": graph_to_dict(graph)},
+        )
+        append_events(self.ledger, [event])
+
+    def _owned_by(self, owner_id):
+        def change(graph) -> None:
+            vendor = graph.principal("p-vendor")
+            graph.principals[vendor.id] = replace(vendor, owner_id=owner_id, owner_ids=())
+
+        return change
+
+    def test_a_denied_path_that_ends_and_returns_is_a_new_decision(self) -> None:
+        """Issue 3, from Julien Ly."""
+
+        packet_id = "owner_can_add_credential:p-ada:p-vendor"
+        first = f"enforcer:{packet_id}"
+        self._rank()
+        deny_task(self.ledger, first, by="Ada Lopez", reason="Payroll closes today.")
+        self._note(self._owned_by("p-ada"))
+        _events, state = sync_ledger(self.ledger)
+        self.assertEqual(packet_authorization(state)[packet_id].id, first)
+        self.assertEqual(ended_paths(state), [])
+
+        for request_id in (f"{first}~2", f"{first}~3"):
+            self._note(self._owned_by(None))
+            _events, state = sync_ledger(self.ledger)
+            decided = packet_authorization(state)[packet_id].id
+            ended = ended_paths(state)[-1]
+            self.assertEqual(ended["request_id"], decided)
+            self.assertEqual(ended["decision_id"], state.denied[decided].id)
+            self._note(self._owned_by("p-ada"))
+            events, state = sync_ledger(self.ledger)
+            current = packet_authorization(state)[packet_id]
+            self.assertEqual((current.id, current.status), (request_id, "pending"))
+            suggested = next(e for e in events if e.kind == "task_suggested" and e.request_id == request_id)
+            self.assertIn(state.denied[decided].id, suggested.sources)
+            if request_id.endswith("~2"):
+                deny_task(self.ledger, request_id, by="Ada Lopez", reason="Still closing.")
+        self.assertEqual(len(ended_paths(state)), 2)
+        authorize_task(self.ledger, f"{first}~3", full=False, by="Ada Lopez")
+        self.assertIsNone(latest_graph(load_events(self.ledger)).principal("p-vendor").owner_id)
+
+    def test_a_denied_alert_is_not_recorded_as_ended(self) -> None:
+        self._rank()
+        deny_task(self.ledger, THEFT, by="Ada Lopez", reason="A known test.")
+        _events, state = sync_ledger(self.ledger)
+        self.assertIn(THEFT, state.denied)
+        self.assertNotIn(THEFT, state.ended)
+
+    def test_an_accepted_map_gap_that_returns_is_asked_again(self) -> None:
+        def rbac(read):
+            def change(graph) -> None:
+                graph.principals["p-etl"] = replace(graph.principal("p-etl"), rbac_read=read)
+
+            return change
+
+        packet_id = "managed_identity_rbac_unread:p-etl"
+        first = f"enforcer:{packet_id}"
+        self._rank()
+        self._note(rbac(False))
+        authorize_task(self.ledger, first, full=False, by="Ada Lopez")
+        _events, state = sync_ledger(self.ledger)
+        self.assertNotIn(f"{first}~2", state.records)
+        self._note(rbac(True))
+        sync_ledger(self.ledger)
+        self._note(rbac(False))
+        _events, state = sync_ledger(self.ledger)
+        self.assertEqual(packet_authorization(state)[packet_id].id, f"{first}~2")
 
     def test_a_returned_payroll_owner_path_opens_a_new_request(self) -> None:
         first = "enforcer:owner_can_add_credential:p-ada:p-vendor"

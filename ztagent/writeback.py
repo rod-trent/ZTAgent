@@ -150,13 +150,7 @@ def _graph_write(rule_id: str, packet: dict | None, principal_id: str) -> str:
             return "Azure credentials are not configured, so the live assignment was not changed."
         if grant_id.startswith("/subscriptions/") or "/providers/Microsoft.Authorization/roleAssignments/" in grant_id:
             delete_role_assignment(grant_id)
-            detail = f"Removed Azure role assignment {grant_id}."
-            run_grant = "" if packet is None else str((packet.get("evidence") or {}).get("host_grant_id") or "")
-            if rule_id == "managed_identity_attach" and run_grant and run_grant != grant_id:
-                if run_grant.startswith("/subscriptions/") or "/roleAssignments/" in run_grant:
-                    delete_role_assignment(run_grant)
-                    detail = f"{detail} Removed Azure role assignment {run_grant}."
-            return detail
+            return f"Removed Azure role assignment {grant_id}."
         return "The Azure role assignment id was not on the map, so the live assignment was not changed."
     return "No live Graph write is mapped for this rule. The authorization is recorded."
 
